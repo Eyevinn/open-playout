@@ -16,7 +16,7 @@ pub struct ControlArgs {
     #[arg(long, env = "HTTP_PORT", default_value_t = 8080)]
     pub http_port: u16,
     /// Bind address of the HTTP server.
-    #[arg(long, env = "CONTROL_ADDR", default_value = "127.0.0.1")]
+    #[arg(long, env = "CONTROL_ADDR", default_value = "0.0.0.0")]
     pub control_addr: String,
     /// Optional bearer token for the control routes. Unset = no API authentication (warned at startup).
     #[arg(long, env = "CONTROL_API_TOKEN", hide_env_values = true)]
@@ -109,17 +109,6 @@ impl ControlArgs {
 pub async fn serve<C: PlayoutControl>(args: &ControlArgs, control: Option<Arc<C>>) -> Result<()> {
     let cfg = args.control_config();
     cfg.warn_if_open();
-    let loopback = args
-        .control_addr
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|a| a.is_loopback());
-    if cfg.token.is_none() && !loopback {
-        tracing::warn!(
-            addr = %args.control_addr,
-            "control API is reachable beyond localhost without CONTROL_API_TOKEN: \
-             anyone who can reach this port can edit the playlist and make the server fetch media URLs"
-        );
-    }
     let addr: SocketAddr = format!("{}:{}", args.control_addr, args.http_port)
         .parse()
         .with_context(|| {
