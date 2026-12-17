@@ -22,8 +22,9 @@ use crate::program::{ProgramConfig, ProgramPipeline};
 use crate::status::{CurrentItem, EventKind, PlayState, PlayoutStatus, StatusHandle};
 use anyhow::Result;
 use gstreamer as gst;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Fill (black / silence) is only committed for slots at most this far ahead of the
@@ -65,8 +66,90 @@ impl From<ClipSpec> for NextClip {
     }
 }
 
+/// Commands of the scheduler-driven mode ([`Playout::start_commanded`]). All times are
+/// *timeline* nanoseconds: program running time plus the engine's timeline offset, which is
+/// continuous across output restarts. The scheduler decides, the engine obeys on the frame grid.
+pub enum EngineCmd {
+    /// Open (resolve, fetch, pre-roll) the clip for slot `seq` on a worker thread.
+    Preload { seq: u64, open: ClipOpen },
+    /// Put slot `seq` on air at the frame at `at_ns`, cutting whatever is on air there. Until its
+    /// clip is ready the program carries black and silence; it never stalls. A time that has
+    /// already passed starts at the next free frame.
+    StartAt { seq: u64, at_ns: i64 },
+    /// End slot `seq` at the frame at `at_ns` (video and audio cut at the same position); fill follows
+    /// until the next `StartAt`.
+    EndAt { seq: u64, at_ns: i64 },
+    /// Make sure the output timeline runs from `at_ns` on (fill when nothing is on air).
+    Fill { at_ns: i64 },
+    /// Drop the preload of slot `seq` (frees its decoder).
+    Cancel { seq: u64 },
+    /// No more items: finish (EOS) once nothing is on air or scheduled.
+    Finish,
+}
+
+/// Feedback of the scheduler-driven engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    /// The preload of slot `seq` finished: `Ok(duration_ns)` = first data is buffered (play length of
+    /// the clip when known), `Err` = it cannot be played.
+    Prepared {
+        seq: u64,
+        result: Result<Option<i64>, String>,
+    },
+    /// Slot `seq` is on air; its first frame has timeline time `at_ns`.
+    OnAir { seq: u64, at_ns: i64 },
+}
+
+/// Receives [`EngineEvent`]s on the engine thread; must not block.
+pub type EventSink = Arc<dyn Fn(EngineEvent) + Send + Sync>;
+
+/// Timeline clock of a commanded engine: program running time plus a continuous offset.
+#[derive(Clone)]
+pub struct EngineClock {
+    program: Arc<ProgramPipeline>,
+    offset_ns: Arc<AtomicI64>,
+}
+
+impl EngineClock {
+    /// Current timeline time in ns, `None` while the output is not running.
+    pub fn now_ns(&self) -> Option<i64> {
+        Some(
+            self.program.running_time()?.nseconds() as i64 + self.offset_ns.load(Ordering::Acquire),
+        )
+    }
+    /// Timeline time minus program (PTS) time: `pts = timeline - offset`.
+    pub fn offset_ns(&self) -> i64 {
+        self.offset_ns.load(Ordering::Acquire)
+    }
+}
+
+/// Connection of the scheduler driver to a commanded engine.
+#[derive(Clone)]
+pub struct EngineLink {
+    pub(crate) tx: std::sync::mpsc::Sender<EngineCmd>,
+    pub(crate) sink: Arc<Mutex<Option<EventSink>>>,
+    pub(crate) clock: EngineClock,
+    pub(crate) format: ProgramFormat,
+}
+
+impl EngineLink {
+    /// Send a command; false when the engine has stopped.
+    pub fn send(&self, cmd: EngineCmd) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+    pub fn set_sink(&self, sink: EventSink) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+    pub fn clock(&self) -> &EngineClock {
+        &self.clock
+    }
+    pub fn format(&self) -> ProgramFormat {
+        self.format
+    }
+}
+
 /// Supplies clips in play order. [`SingleFile`] (M1), [`crate::SegmentClip`] and
-/// [`crate::PlaylistSource`] (M2) implement it. `next_clip` must not block: anything slow
+/// [`crate::SegmentClip`] implement it. `next_clip` must not block: anything slow
 /// belongs in the returned [`ClipOpen`].
 pub trait ClipSource: Send + 'static {
     /// Next clip to play, or None when the programme is over.
@@ -138,21 +221,70 @@ pub struct Playout {
     status: StatusHandle,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    link: Option<EngineLink>,
 }
 
 impl Playout {
     pub fn start(cfg: PlayoutConfig, source: impl ClipSource) -> Result<Self> {
+        Self::start_inner(cfg, Box::new(source), false)
+    }
+
+    /// Starts an engine that is driven by [`EngineCmd`]s (see [`crate::SchedulerDriver`]) instead
+    /// of pulling clips from a [`ClipSource`]. The output stays up (fill) whatever the commands do.
+    pub fn start_commanded(mut cfg: PlayoutConfig) -> Result<Self> {
+        // Scheduler decisions precede the frame they concern by the driver lead (400 ms by default).
+        cfg.lead = cfg.lead.min(Duration::from_millis(250));
+        struct Never;
+        impl ClipSource for Never {
+            fn next_clip(&mut self) -> Option<NextClip> {
+                None
+            }
+        }
+        Self::start_inner(cfg, Box::new(Never), true)
+    }
+
+    /// The command link of a [`start_commanded`](Self::start_commanded) engine.
+    pub fn link(&self) -> Option<EngineLink> {
+        self.link.clone()
+    }
+
+    fn start_inner(
+        cfg: PlayoutConfig,
+        source: Box<dyn ClipSource>,
+        commanded: bool,
+    ) -> Result<Self> {
         gstreamer::init()?;
         let status = StatusHandle::default();
         let program = Arc::new(ProgramPipeline::new(&cfg.program, status.clone())?);
         let stop = Arc::new(AtomicBool::new(false));
-        let mut engine = Engine::new(
-            cfg,
-            program.clone(),
-            status.clone(),
-            Box::new(source),
-            stop.clone(),
-        );
+        let mut link = None;
+        let mut cm = None;
+        if commanded {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sink: Arc<Mutex<Option<EventSink>>> = Default::default();
+            let offset_ns = Arc::new(AtomicI64::new(0));
+            link = Some(EngineLink {
+                tx,
+                sink: sink.clone(),
+                clock: EngineClock {
+                    program: program.clone(),
+                    offset_ns: offset_ns.clone(),
+                },
+                format: cfg.program.format,
+            });
+            cm = Some(CmdMode {
+                rx,
+                sink,
+                offset_ns,
+                pre: BTreeMap::new(),
+                ops: Vec::new(),
+                cur_seq: None,
+                tail: None,
+                finish: false,
+            });
+        }
+        let mut engine = Engine::new(cfg, program.clone(), status.clone(), source, stop.clone());
+        engine.cm = cm;
         program.start();
         let thread = std::thread::Builder::new()
             .name("playout-engine".into())
@@ -164,6 +296,7 @@ impl Playout {
             status,
             stop,
             thread: Some(thread),
+            link,
         })
     }
 
@@ -273,6 +406,48 @@ struct Engine {
     last_backlog_warn: Option<Instant>,
     black: gst::Buffer,
     silence: gst::Buffer,
+    /// Scheduler-driven mode state; `None` = pull mode (`ClipSource`).
+    cm: Option<CmdMode>,
+}
+
+enum PreState {
+    Opening(std::thread::JoinHandle<Result<ClipDecoder, ClipError>>),
+    Ready(Box<ClipDecoder>),
+}
+
+struct PreSlot {
+    meta: ClipMeta,
+    state: PreState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OpKind {
+    /// Sorts before `Start` at the same time: the old slot ends where the new one begins.
+    End,
+    Start,
+}
+
+struct Op {
+    at_ns: i64,
+    kind: OpKind,
+    seq: u64,
+}
+
+/// The outgoing clip: its audio keeps playing until the audio cursor reaches the cut.
+struct Tail {
+    active: Box<Active>,
+    cut: gst::ClockTime,
+}
+
+struct CmdMode {
+    rx: std::sync::mpsc::Receiver<EngineCmd>,
+    sink: Arc<Mutex<Option<EventSink>>>,
+    offset_ns: Arc<AtomicI64>,
+    pre: BTreeMap<u64, PreSlot>,
+    ops: Vec<Op>,
+    cur_seq: Option<u64>,
+    tail: Option<Tail>,
+    finish: bool,
 }
 
 impl Engine {
@@ -308,6 +483,7 @@ impl Engine {
             v_underflow: false,
             a_underflow: false,
             last_backlog_warn: None,
+            cm: None,
         }
     }
 
@@ -319,7 +495,20 @@ impl Engine {
                 break false;
             }
             self.housekeeping();
-            if let Some(now) = self.program.running_time() {
+            if self.cm.is_some() {
+                self.run_commanded_step();
+                if self.started && self.is_finished_playing() {
+                    break true;
+                }
+                if !self.started
+                    && self
+                        .cm
+                        .as_ref()
+                        .is_some_and(|c| c.finish && c.ops.is_empty())
+                {
+                    break true;
+                }
+            } else if let Some(now) = self.program.running_time() {
                 if self.program.epoch() != self.epoch {
                     // Output (re)started: running time restarts at zero.
                     self.epoch = self.program.epoch();
@@ -368,7 +557,294 @@ impl Engine {
     }
 
     fn is_finished_playing(&self) -> bool {
+        if let Some(cm) = &self.cm {
+            return cm.finish
+                && cm.ops.is_empty()
+                && cm.tail.is_none()
+                && !matches!(self.cur, Slot::Clip(_));
+        }
         matches!(self.cur, Slot::None) && self.next.is_none() && self.source_exhausted
+    }
+
+    // ---- scheduler-driven mode ----------------------------------------------------
+
+    fn emit_event(&self, ev: EngineEvent) {
+        if let Some(cm) = &self.cm {
+            let sink = cm.sink.lock().unwrap().clone();
+            if let Some(f) = sink {
+                f(ev);
+            }
+        }
+    }
+
+    fn offset(&self) -> i64 {
+        self.cm
+            .as_ref()
+            .map_or(0, |c| c.offset_ns.load(Ordering::Acquire))
+    }
+
+    /// Video frame index of timeline time `ns` (nearest grid frame).
+    fn frame_of(&self, ns: i64) -> i64 {
+        let ns = (ns - self.offset()).max(0) as i128;
+        let (num, den) = (self.fmt.fps_num as i128, self.fmt.fps_den as i128);
+        ((2 * ns * num + den * 1_000_000_000) / (2 * den * 1_000_000_000)) as i64
+    }
+
+    fn cursor_timeline_ns(&self) -> i64 {
+        self.fmt.video_pts(self.v_n).nseconds() as i64 + self.offset()
+    }
+
+    /// One iteration of the commanded engine: commands, epoch handling, slot emission.
+    fn run_commanded_step(&mut self) {
+        self.process_cmds();
+        let Some(now) = self.program.running_time() else {
+            return;
+        };
+        if self.program.epoch() != self.epoch {
+            // Output (re)started: running time restarts at zero. Keep the timeline continuous
+            // by moving the offset, so scheduled times and pending cuts stay valid.
+            let first = self.epoch == 0;
+            self.epoch = self.program.epoch();
+            if self.started && !first {
+                let cm = self.cm.as_ref().unwrap();
+                let old_cursor = self.fmt.video_pts(self.v_n).nseconds() as i64
+                    + cm.offset_ns.load(Ordering::Acquire);
+                cm.offset_ns
+                    .store(old_cursor - now.nseconds() as i64, Ordering::Release);
+                self.init_cursors(now);
+                tracing::warn!("output restarted; timeline kept continuous");
+            }
+        }
+        if self.started {
+            self.tick(now);
+        }
+    }
+
+    /// Starts the grid (once) at timeline time `at_ns`, or the next free frame if that has passed.
+    fn ensure_started(&mut self, at_ns: i64) {
+        if self.started {
+            return;
+        }
+        let Some(now) = self.program.running_time() else {
+            return;
+        };
+        let at = gst::ClockTime::from_nseconds((at_ns - self.offset()).max(0) as u64);
+        self.init_cursors(now.max(at));
+    }
+
+    fn process_cmds(&mut self) {
+        loop {
+            let cmd = match self.cm.as_ref().unwrap().rx.try_recv() {
+                Ok(c) => c,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Driver gone: finish what is on air.
+                    self.cm.as_mut().unwrap().finish = true;
+                    break;
+                }
+            };
+            match cmd {
+                EngineCmd::Preload { seq, open } => {
+                    let meta = ClipMeta {
+                        label: open.label,
+                        item_id: open.item_id,
+                        index: open.index,
+                    };
+                    tracing::info!(clip = %meta.label, seq, "preloading clip");
+                    let ctx = OpenCtx {
+                        format: self.fmt,
+                        queues: self.cfg.queues,
+                        status: self.status.clone(),
+                    };
+                    let f = open.open;
+                    match std::thread::Builder::new()
+                        .name("clip-open".into())
+                        .spawn(move || f(&ctx))
+                    {
+                        Ok(h) => {
+                            self.cm.as_mut().unwrap().pre.insert(
+                                seq,
+                                PreSlot {
+                                    meta,
+                                    state: PreState::Opening(h),
+                                },
+                            );
+                        }
+                        Err(e) => self.emit_event(EngineEvent::Prepared {
+                            seq,
+                            result: Err(format!("cannot spawn clip-open thread: {e}")),
+                        }),
+                    }
+                }
+                EngineCmd::StartAt { seq, at_ns } => {
+                    self.ensure_started(at_ns);
+                    self.add_op(Op {
+                        at_ns,
+                        kind: OpKind::Start,
+                        seq,
+                    });
+                }
+                EngineCmd::EndAt { seq, at_ns } => self.add_op(Op {
+                    at_ns,
+                    kind: OpKind::End,
+                    seq,
+                }),
+                EngineCmd::Fill { at_ns } => self.ensure_started(at_ns),
+                EngineCmd::Cancel { seq } => {
+                    let cm = self.cm.as_mut().unwrap();
+                    cm.pre.remove(&seq);
+                    cm.ops
+                        .retain(|o| !(o.kind == OpKind::Start && o.seq == seq));
+                }
+                EngineCmd::Finish => self.cm.as_mut().unwrap().finish = true,
+            }
+        }
+    }
+
+    fn add_op(&mut self, op: Op) {
+        let cm = self.cm.as_mut().unwrap();
+        // A repeated command (ItemEnded after CutTo) replaces the earlier one.
+        cm.ops.retain(|o| !(o.kind == op.kind && o.seq == op.seq));
+        cm.ops.push(op);
+        cm.ops.sort_by_key(|o| (o.at_ns, o.kind));
+    }
+
+    /// Reaps finished preloads and reports them.
+    fn poll_preloads(&mut self) {
+        let done: Vec<u64> = self
+            .cm
+            .as_ref()
+            .unwrap()
+            .pre
+            .iter()
+            .filter(|(_, p)| matches!(&p.state, PreState::Opening(h) if h.is_finished()))
+            .map(|(k, _)| *k)
+            .collect();
+        for seq in done {
+            let slot = self.cm.as_mut().unwrap().pre.remove(&seq).unwrap();
+            let PreState::Opening(h) = slot.state else {
+                continue;
+            };
+            match h.join() {
+                Ok(Ok(dec)) => {
+                    let duration = dec.duration().map(|d| d.nseconds() as i64);
+                    self.cm.as_mut().unwrap().pre.insert(
+                        seq,
+                        PreSlot {
+                            meta: slot.meta,
+                            state: PreState::Ready(Box::new(dec)),
+                        },
+                    );
+                    self.emit_event(EngineEvent::Prepared {
+                        seq,
+                        result: Ok(duration),
+                    });
+                }
+                Ok(Err(e)) => {
+                    tracing::error!(clip = %slot.meta.label, error = %e, "clip could not be opened");
+                    self.status.update(|s| {
+                        s.items_skipped += 1;
+                        s.last_error = Some(format!("{}: {e}", slot.meta.label));
+                    });
+                    self.status.push_event(
+                        EventKind::ItemSkipped,
+                        slot.meta.item_id.clone(),
+                        e.to_string(),
+                    );
+                    self.emit_event(EngineEvent::Prepared {
+                        seq,
+                        result: Err(e.to_string()),
+                    });
+                }
+                Err(_) => self.emit_event(EngineEvent::Prepared {
+                    seq,
+                    result: Err("clip open thread panicked".into()),
+                }),
+            }
+        }
+    }
+
+    /// Moves the on-air clip to the tail: its video ends now, its audio at the same position.
+    fn cut_current(&mut self) {
+        let cut = self.fmt.video_pts(self.v_n);
+        let old = std::mem::replace(&mut self.cur, Slot::None);
+        let cm = self.cm.as_mut().unwrap();
+        cm.cur_seq = None;
+        if let Slot::Clip(active) = old {
+            tracing::info!(clip = %active.meta.label, frames = active.frames_out, "clip cut");
+            cm.tail = Some(Tail { active, cut });
+            self.status.update(|s| {
+                s.clips_completed += 1;
+                s.current = None;
+            });
+        }
+    }
+
+    /// Applies the scheduled start/end operations that are due at the next video frame.
+    fn apply_ops(&mut self) {
+        loop {
+            let Some(op) = self.cm.as_ref().unwrap().ops.first() else {
+                return;
+            };
+            if self.frame_of(op.at_ns) > self.v_n as i64 {
+                return;
+            }
+            let (kind, seq) = (op.kind, op.seq);
+            match kind {
+                OpKind::End => {
+                    if self.cm.as_ref().unwrap().cur_seq == Some(seq) {
+                        self.cut_current();
+                    } else {
+                        // Ended before it ever started (take timeout, truncation): drop it.
+                        let cm = self.cm.as_mut().unwrap();
+                        cm.ops
+                            .retain(|o| !(o.kind == OpKind::Start && o.seq == seq));
+                        cm.pre.remove(&seq);
+                    }
+                    let cm = self.cm.as_mut().unwrap();
+                    if let Some(i) = cm
+                        .ops
+                        .iter()
+                        .position(|o| o.kind == OpKind::End && o.seq == seq)
+                    {
+                        cm.ops.remove(i);
+                    }
+                }
+                OpKind::Start => {
+                    if self.cm.as_ref().unwrap().cur_seq == Some(seq) {
+                        self.cm.as_mut().unwrap().ops.remove(0);
+                        continue;
+                    }
+                    // The previous slot ends where this one begins, whether or not it is ready.
+                    if self.cm.as_ref().unwrap().cur_seq.is_some() {
+                        self.cut_current();
+                    }
+                    let state = self.cm.as_mut().unwrap().pre.remove(&seq);
+                    match state {
+                        Some(PreSlot {
+                            meta,
+                            state: PreState::Ready(dec),
+                        }) => {
+                            self.cm.as_mut().unwrap().ops.remove(0);
+                            self.begin_clip(*dec, meta);
+                            self.cm.as_mut().unwrap().cur_seq = Some(seq);
+                            self.check_ready();
+                            let at = self.cursor_timeline_ns();
+                            self.emit_event(EngineEvent::OnAir { seq, at_ns: at });
+                        }
+                        Some(other) => {
+                            // Still opening: fill (black/silence) until it is ready.
+                            self.cm.as_mut().unwrap().pre.insert(seq, other);
+                            return;
+                        }
+                        None => {
+                            // Failed or cancelled: nothing to put on air.
+                            self.cm.as_mut().unwrap().ops.remove(0);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn init_cursors(&mut self, now: gst::ClockTime) {
@@ -390,14 +866,19 @@ impl Engine {
                 self.fail_clip(&meta, e, None, false);
             }
         }
-        self.adopt_next();
+        if self.cm.is_some() {
+            self.poll_preloads();
+        } else {
+            self.adopt_next();
+        }
         if let Slot::Failed { until } = self.cur {
             if self.program.running_time().is_some_and(|n| n >= until) {
                 self.cur = Slot::None;
             }
         }
         // Start opening the next clip when due.
-        if self.next.is_none() && !self.source_exhausted && self.preload_due() {
+        if self.cm.is_none() && self.next.is_none() && !self.source_exhausted && self.preload_due()
+        {
             match self.source.next_clip() {
                 None => self.source_exhausted = true,
                 Some(next) => {
@@ -439,7 +920,7 @@ impl Engine {
 
     /// Takes a finished preload as the on-air clip when none is on air.
     fn adopt_next(&mut self) {
-        if !matches!(self.cur, Slot::None) {
+        if self.cm.is_some() || !matches!(self.cur, Slot::None) {
             return;
         }
         if self.next.as_ref().is_some_and(|p| p.handle.is_finished()) {
@@ -558,6 +1039,9 @@ impl Engine {
             s.last_error = Some(format!("{label}: {err}"));
             s.current = None;
         });
+        if let Some(cm) = &mut self.cm {
+            cm.cur_seq = None;
+        }
         self.status.push_event(
             if skipped {
                 EventKind::ItemSkipped
@@ -574,6 +1058,9 @@ impl Engine {
             if matches!(c.v, St::Done(_)) && matches!(c.a, St::Done(_)) {
                 tracing::info!(uri = %c.dec.spec.uri, frames = c.frames_out, "clip completed");
                 self.cur = Slot::None;
+                if let Some(cm) = &mut self.cm {
+                    cm.cur_seq = None;
+                }
                 self.status.update(|s| {
                     s.clips_completed += 1;
                     s.current = None;
@@ -676,6 +1163,9 @@ impl Engine {
             Black,
             Wait,
         }
+        if self.cm.is_some() {
+            self.apply_ops();
+        }
         let cursor = self.fmt.video_pts(self.v_n);
         if self.is_finished_playing() {
             return false;
@@ -741,7 +1231,9 @@ impl Engine {
         if filled {
             self.status.update(|s| s.fill_video_frames += 1);
         }
-        let _ = self.program.push_video(buf);
+        if let Err(e) = self.program.push_video(buf) {
+            tracing::warn!(pts = %pts, error = ?e, "video buffer rejected by the program pipeline");
+        }
         self.v_n += 1;
         true
     }
@@ -758,8 +1250,31 @@ impl Engine {
         if self.is_finished_playing() {
             return false;
         }
-        let action = match &mut self.cur {
-            Slot::Clip(c) if c.ready => match c.a {
+        // The outgoing clip's audio plays until the audio cursor reaches the cut.
+        let mut use_tail = false;
+        if let Some(cm) = &mut self.cm {
+            if let Some(t) = &cm.tail {
+                if cursor >= t.cut {
+                    cm.tail = None;
+                } else {
+                    use_tail = true;
+                }
+            }
+        }
+        let src: Option<&mut Active> = if use_tail {
+            self.cm
+                .as_mut()
+                .and_then(|c| c.tail.as_mut())
+                .map(|t| &mut *t.active)
+        } else {
+            match &mut self.cur {
+                Slot::Clip(c) if c.ready => Some(&mut **c),
+                _ => None,
+            }
+        };
+        let action = match src {
+            Some(c) => match c.a {
+                St::Done(_) if use_tail => A::Silent,
                 St::Done(_) => A::Wait,
                 St::Silent => match c.v {
                     St::Done(end) if cursor >= end => {
@@ -804,7 +1319,11 @@ impl Engine {
                     }
                 }
             },
-            _ => A::Fill { underflow: false },
+            None => A::Fill { underflow: false },
+        };
+        let action = match action {
+            A::Fill { .. } if use_tail => A::Silent,
+            a => a,
         };
         let pts = self.fmt.audio_pts(self.a_samples);
         let dur = self.fmt.audio_pts(AUDIO_CHUNK_SAMPLES);
@@ -834,7 +1353,9 @@ impl Engine {
         if filled {
             self.status.update(|s| s.fill_audio_chunks += 1);
         }
-        let _ = self.program.push_audio(buf);
+        if let Err(e) = self.program.push_audio(buf) {
+            tracing::warn!(pts = %pts, error = ?e, "audio buffer rejected by the program pipeline");
+        }
         self.a_samples += AUDIO_CHUNK_SAMPLES;
         true
     }

@@ -5,6 +5,20 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) fn item_duration_ns(index: usize, it: &PlaylistItem) -> Result<i64, PlaylistError> {
+    if it.tams.is_live() {
+        // Live items are clock-bounded by their time budget.
+        return match it.duration_ms {
+            Some(ms) if ms > 0 => i64::try_from(ms)
+                .ok()
+                .and_then(|m| m.checked_mul(1_000_000))
+                .ok_or(PlaylistError::LiveNeedsDuration {
+                    item: it.id.clone(),
+                }),
+            _ => Err(PlaylistError::LiveNeedsDuration {
+                item: it.id.clone(),
+            }),
+        };
+    }
     let (s, e) = it.tams.range_ns().map_err(|source| match source {
         crate::timerange::TimeRangeError::Unbounded => PlaylistError::UnboundedTimerange {
             item: it.id.clone(),
@@ -79,6 +93,25 @@ pub(crate) fn validate_playlist(p: &Playlist) -> Result<(), PlaylistError> {
 
         let dur = item_duration_ns(i, it)?;
         check_store(&it.id, &it.tams.store)?;
+        if let Some(st) = &it.start_time {
+            if p.loop_playlist {
+                return Err(PlaylistError::InvalidStartTime {
+                    item: it.id.clone(),
+                    reason: "start_time is not allowed in a looping playlist".into(),
+                });
+            }
+            if crate::rfc3339::parse_unix_ns(st).is_none() {
+                return Err(PlaylistError::InvalidStartTime {
+                    item: it.id.clone(),
+                    reason: "not a valid RFC 3339 timestamp".into(),
+                });
+            }
+        } else if it.on_overrun.is_some() {
+            return Err(PlaylistError::InvalidStartTime {
+                item: it.id.clone(),
+                reason: "on_overrun requires start_time".into(),
+            });
+        }
 
         let mut flows: Vec<Uuid> = Vec::new();
         let mut add = |field: String, id: Uuid| -> Result<(), PlaylistError> {
@@ -191,7 +224,7 @@ mod tests {
         ));
         assert!(matches!(
             pl(vec![item("a", "[5:0_)")]).validate(),
-            Err(PlaylistError::UnboundedTimerange { .. })
+            Err(PlaylistError::LiveNeedsDuration { .. })
         ));
     }
 

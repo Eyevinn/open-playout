@@ -1,7 +1,7 @@
 """Golden (known-conformant) and deliberately broken test streams, built with ffmpeg/libx264.
 
 The golden stream is encoded to satisfy every default threshold in thresholds.toml
-(H.264 High@3.1, nal-hrd CBR 4 Mbit/s, 1 s VBV, GOP 50, BT.709 limited range VUI, AAC-LC 48k stereo
+(H.264 High@3.1, nal-hrd CBR 4 Mbit/s, 140 ms VBV (560 kbit), GOP 50, BT.709 limited range VUI, AAC-LC 48k stereo
 128k at -23 LUFS, PAT/PMT every 100 ms, PCR every 20 ms on a 4.8 Mbit/s CBR mux).
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ X264_DEFAULT = "nal-hrd=cbr:force-cfr=1:aud=1:colorprim=bt709:transfer=bt709:col
 
 
 def build(dst, secs=16, *, source="testsrc2=size={size}:rate={fps}", fps="25", size="1280x720", profile="high", level="3.1",
-          bitrate="4000k", maxrate="4000k", bufsize="4000k", bframes=0, gop=50, x264_params=X264_DEFAULT,
+          bitrate="4000k", maxrate="4000k", bufsize="560k", bframes=0, gop=50, x264_params=X264_DEFAULT,
           color_flags=True, pix_fmt="yuv420p", audio_filter="volume=-1.2dB", ar=48000, ac=2, abitrate="128k",
           a_offset=0.0, muxrate=4800000, pcr_period=20, pat_period=0.1, extra_video=(), vf=None, video_bsf=None):
     ff = shutil.which("ffmpeg")

@@ -139,6 +139,20 @@ def main():
         results.append(("a_silence (WARN)", [] if ok else [f"audio.silence={st.get('audio.silence')}"], []))
         print(f"[{'ok  ' if ok else 'FAIL'}] a_silence (WARN)                     audio.silence={st.get('audio.silence')}", flush=True)
 
+    # ---- HRD slack: bounded, M3 only (unit level on hrd_simulate with synthetic access units)
+    from qg import video as qv
+    def sim(first_bits, slack):
+        aus = [{"dts": 90000 * i * 40 // 1000, "bytes": (first_bits if i == 0 else 4000 * 40 // 8) // (8 if i == 0 else 1), "sei": []} for i in range(30)]
+        return qv.hrd_simulate(aus, {}, 4_000_000, 560_000, True, slack)["underflow"]
+    for nm, bits, slack, want_fail in [("hrd_slack_m3_571k_ok", 572_000, 56_000, False), ("hrd_slack_m3_20pct_over_fails", 672_000, 56_000, True),
+                                       ("hrd_slack_default_571k_fails", 572_000, 64, True)]:
+        if a.only and a.only not in "hrd_slack":
+            continue
+        got = sim(bits, slack) > 0
+        pr = [] if got == want_fail else [f"underflow detected={got}, expected {want_fail}"]
+        results.append((nm, pr, []))
+        print(f"[{'ok  ' if not pr else 'FAIL'}] {nm:34} underflow detected={got}" + ("" if not pr else "\n         " + "; ".join(pr)), flush=True)
+
     # ---- SCTE-35 (synthetic injection into the golden TS)
     ts, aus = synth.video_aus(good)
     idr = [i for i, x in enumerate(aus) if x["idr"]]
@@ -152,6 +166,9 @@ def main():
     scte("scte_ok_splice_insert", [(0.5, synth.splice_insert(7, p_idr, duration90k=2700000))], ok=True)
     scte("scte_ok_time_signal", [(0.5, synth.time_signal(p_idr, seg_event_id=3, duration90k=2700000))], ok=True)
     scte("scte_ok_pts_adjustment", [(0.5, synth.splice_insert(7, (p_idr - 90000 * 100) % (1 << 33), pts_adjustment=90000 * 100))], ok=True)
+    scte("scte_ok_cancel", [(0.5, synth.splice_insert(7, p_idr, duration90k=2700000)), (1.0, synth.splice_cancel(7))], ok=True)
+    scte("scte_cancel_unannounced", [(0.5, synth.splice_insert(7, p_idr, duration90k=2700000)), (1.0, synth.splice_cancel(99))], ["scte35.cancel"])
+    scte("scte_cancel_after_splice", [(0.5, synth.splice_insert(7, p_idr, duration90k=2700000)), (idr[3] / 25 + 2.0, synth.splice_cancel(7))], ["scte35.cancel"])
     scte("scte_bad_crc", [(0.5, synth.splice_insert(9, p_idr, good_crc=False))], ["scte35.crc"])
     scte("scte_not_idr", [(0.5, synth.splice_insert(8, p_non))], ["scte35.idr_at_splice"])
     scte("scte_short_preroll", [(idr[3] / 25 - 1.5, synth.splice_insert(10, p_idr))], ["scte35.preroll"])

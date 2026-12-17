@@ -52,6 +52,11 @@ def splice_insert(event_id, pts_time, pts_adjustment=0, duration90k=None, out_of
     return _section(0x05, cmd, pts_adjustment, **kw)
 
 
+def splice_cancel(event_id, pts_adjustment=0, **kw):
+    """splice_insert with splice_event_cancel_indicator = 1."""
+    return _section(0x05, struct.pack(">I", event_id) + bytes([0xFF]), pts_adjustment, **kw)
+
+
 def time_signal(pts_time, pts_adjustment=0, seg_event_id=1, type_id=0x34, duration90k=0, **kw):
     cmd = _splice_time(pts_time)
     # cancel=0 (0x7F: reserved bits set); program_segmentation=1, duration_flag=1, delivery_not_restricted=1, reserved=1s

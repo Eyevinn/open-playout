@@ -2,31 +2,213 @@ use super::*;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
+use playout_core::scheduler::{Decision, Event, Scheduler, SchedulerConfig};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use tower::ServiceExt;
 
-/// Control implementation for tests; never called by the 501 skeleton.
-struct NoControl;
-impl PlayoutControl for NoControl {
-    async fn edit(&self, _: EditRequest) -> Result<EditApplied, ControlError> {
-        Err(ControlError::Unavailable("test".into()))
+/// In-process controller for tests: a real (pure) `Scheduler` behind a mutex; the test sets the clock.
+struct Fake {
+    sched: std::sync::Mutex<Scheduler>,
+    now: std::sync::atomic::AtomicI64,
+    gone: std::sync::Mutex<Vec<String>>,
+}
+
+const S: i64 = 1_000_000_000;
+
+fn item_json(id: &str, secs: i64) -> Value {
+    serde_json::json!({
+        "id": id,
+        "tams": {"store": "http://localhost:1", "flow_id": "00000000-0000-0000-0000-000000000001",
+                 "timerange": format!("[0:0_{secs}:0)")}
+    })
+}
+
+fn playlist_json(items: &[(&str, i64)]) -> Value {
+    serde_json::json!({"id": "p", "items": items.iter().map(|(i, s)| item_json(i, *s)).collect::<Vec<_>>()})
+}
+
+impl Fake {
+    fn new(items: &[(&str, i64)]) -> Arc<Self> {
+        let mut pl: Playlist = serde_json::from_value(playlist_json(items)).unwrap();
+        pl.revision = 1;
+        let cfg = SchedulerConfig {
+            preroll_lead_ns: 5 * S,
+            ..SchedulerConfig::default()
+        };
+        let mut s = Scheduler::new(pl, cfg).unwrap();
+        let ds = s.handle(0, Event::Start { index: 0 });
+        Self::resolve_all(&mut s, 0, ds);
+        Arc::new(Fake {
+            sched: std::sync::Mutex::new(s),
+            now: std::sync::atomic::AtomicI64::new(0),
+            gone: Default::default(),
+        })
     }
-    async fn take(&self, _: &str, _: Option<u64>) -> Result<EditApplied, ControlError> {
-        Err(ControlError::Unavailable("test".into()))
+
+    fn resolve_all(s: &mut Scheduler, now: i64, mut ds: Vec<Decision>) -> Vec<Decision> {
+        let mut i = 0;
+        while i < ds.len() {
+            if let Decision::Resolve { slot, .. } = ds[i].clone() {
+                ds.extend(s.handle(
+                    now,
+                    Event::Resolved {
+                        seq: slot.seq,
+                        outcome: playout_core::scheduler::ResolveOutcome::Ready {
+                            duration_ns: None,
+                        },
+                    },
+                ));
+            }
+            i += 1;
+        }
+        ds
     }
-    async fn cut(&self, _: Option<u64>) -> Result<EditApplied, ControlError> {
-        Err(ControlError::Unavailable("test".into()))
+
+    fn set_now(&self, secs: i64) {
+        let t = secs * S;
+        self.now.store(t, std::sync::atomic::Ordering::SeqCst);
+        let mut s = self.sched.lock().unwrap();
+        let ds = s.handle(t, Event::Tick);
+        Self::resolve_all(&mut s, t, ds);
+    }
+
+    fn run(&self, ev: Event) -> Result<EditApplied, ControlError> {
+        let t = self.now.load(std::sync::atomic::Ordering::SeqCst);
+        let mut s = self.sched.lock().unwrap();
+        let ds = s.handle(t, ev);
+        let ds = Self::resolve_all(&mut s, t, ds);
+        for d in ds {
+            match d {
+                Decision::EditApplied {
+                    revision,
+                    frozen_until_ns,
+                    effect,
+                    item_id,
+                    expected_at_ns,
+                    ..
+                } => {
+                    return Ok(EditApplied {
+                        revision,
+                        frozen_until_ns,
+                        effects: vec![playout_core::control::EditEffect {
+                            kind: effect,
+                            item_id,
+                            expected_at_ns,
+                        }],
+                        expected_at_ns,
+                        unverified_items: vec![],
+                    })
+                }
+                Decision::EditRejected { rejection, .. } => return Err(rejection.into()),
+                _ => {}
+            }
+        }
+        panic!("no answer")
+    }
+
+    fn preflight(&self, req: &EditRequest) -> Result<(), ControlError> {
+        let gone = self.gone.lock().unwrap();
+        let items: Vec<&playout_core::PlaylistItem> = match &req.op {
+            playout_core::edit::EditOp::ReplaceItem { item, .. } => vec![item],
+            playout_core::edit::EditOp::Append { items }
+            | playout_core::edit::EditOp::Insert { items, .. } => items.iter().collect(),
+            _ => vec![],
+        };
+        for it in items {
+            if !it.tams.audio_flows.is_empty() {
+                return Err(ControlError::Unsupported {
+                    item_id: it.id.clone(),
+                    feature: "audio_flows".into(),
+                });
+            }
+            if gone.contains(&it.id) {
+                return Err(ControlError::ItemGone {
+                    item_id: it.id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PlayoutControl for Fake {
+    async fn edit(&self, req: EditRequest) -> Result<EditApplied, ControlError> {
+        self.preflight(&req)?;
+        self.run(Event::Edit {
+            request_id: 0,
+            request: req,
+        })
+    }
+    async fn take(
+        &self,
+        item_id: &str,
+        if_match: Option<u64>,
+    ) -> Result<EditApplied, ControlError> {
+        self.run(Event::Take {
+            request_id: 0,
+            item_id: item_id.into(),
+            if_match,
+        })
+    }
+    async fn cut(&self, if_match: Option<u64>) -> Result<EditApplied, ControlError> {
+        self.run(Event::Cut {
+            request_id: 0,
+            if_match,
+        })
     }
     fn playlist(&self) -> Arc<Playlist> {
-        unreachable!()
+        Arc::new(self.sched.lock().unwrap().playlist().clone())
     }
     fn view(&self) -> ControlView {
-        unreachable!()
+        let s = self.sched.lock().unwrap();
+        let now = self.now.load(std::sync::atomic::Ordering::SeqCst);
+        ControlView {
+            revision: s.playlist().revision,
+            on_air: s.current(),
+            next: s.timeline(4).into_iter().skip(1).collect(),
+            frozen_until_ns: s.editability(now).frozen_until_ns,
+            now_ns: now,
+            timeline_origin_unix_ns: 0,
+            live_head_lag_ns: None,
+            pending_cues: vec![],
+            taking: None,
+        }
     }
     fn events_since(&self, _: u64) -> Vec<StatusEvent> {
-        unreachable!()
+        vec![]
     }
+}
+
+type Resp = (StatusCode, Value, Option<String>, axum::http::HeaderMap);
+
+async fn call_h(
+    app: Router,
+    method: &str,
+    uri: &str,
+    auth: Option<&str>,
+    hdrs: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Resp {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(a) = auth {
+        b = b.header("authorization", a);
+    }
+    for (k, v) in hdrs {
+        b = b.header(*k, *v);
+    }
+    let resp = app
+        .oneshot(b.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let ct = headers
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v, ct, headers)
 }
 
 async fn call(
@@ -36,29 +218,23 @@ async fn call(
     auth: Option<&str>,
     body: Vec<u8>,
 ) -> (StatusCode, Value, Option<String>) {
-    let mut b = Request::builder().method(method).uri(uri);
-    if let Some(a) = auth {
-        b = b.header("authorization", a);
-    }
-    let resp = app
-        .oneshot(b.body(Body::from(body)).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .map(|v| v.to_str().unwrap().to_string());
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, v, ct)
+    let (s, v, c, _) = call_h(app, method, uri, auth, &[], body).await;
+    (s, v, c)
 }
 
-fn app(token: Option<&str>) -> Router {
+fn app_with(token: Option<&str>, ctl: Arc<Fake>) -> Router {
     let cfg = ControlConfig {
         token: token.map(Arc::from),
     };
-    router(&cfg, Some(Arc::new(NoControl)))
+    router(&cfg, Some(ctl))
+}
+
+fn app(token: Option<&str>) -> Router {
+    app_with(token, Fake::new(&[("A", 30), ("B", 30), ("C", 30)]))
+}
+
+fn body(v: Value) -> Vec<u8> {
+    serde_json::to_vec(&v).unwrap()
 }
 
 #[test]
@@ -94,21 +270,343 @@ fn openapi_documents_every_route_and_error_code() {
 }
 
 #[tokio::test]
-async fn control_routes_are_501_problem_json() {
-    for (m, p) in [
-        ("GET", "/playlist"),
-        ("PUT", "/playlist"),
-        ("PATCH", "/playlist"),
-        ("POST", "/take"),
-        ("POST", "/cut"),
-        ("GET", "/status"),
-        ("GET", "/events"),
-    ] {
-        let (s, v, ct) = call(app(None), m, p, None, vec![]).await;
-        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{m} {p}");
-        assert_eq!(ct.as_deref(), Some("application/problem+json"));
-        assert_eq!(v["code"], "not_implemented");
+async fn get_playlist_returns_etag_of_the_revision() {
+    let (s, v, _, h) = call_h(app(None), "GET", "/playlist", None, &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get("etag").unwrap(), "\"1\"");
+    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+}
+
+fn patch_replace(id: &str, with: &str) -> Vec<u8> {
+    body(serde_json::json!({"op": "replace_item", "item_id": id, "item": item_json(with, 30)}))
+}
+
+#[tokio::test]
+async fn s1_patch_with_if_match_applies_and_bumps_etag() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+    ctl.set_now(5);
+    for im in ["\"1\"", "1"] {
+        let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+        ctl.set_now(5);
+        let (s, v, _, h) = call_h(
+            app_with(None, ctl.clone()),
+            "PATCH",
+            "/playlist",
+            None,
+            &[("if-match", im)],
+            patch_replace("C", "D"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["revision"], 2);
+        assert_eq!(h.get("etag").unwrap(), "\"2\"");
+        assert_eq!(ctl.playlist().items[2].id, "D");
     }
+}
+
+#[tokio::test]
+async fn s2_frozen_horizon_is_422_with_item_ids() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+    ctl.set_now(25);
+    let (s, v, ct, _) = call_h(
+        app_with(None, ctl.clone()),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "\"1\"")],
+        patch_replace("B", "D"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ct.as_deref(), Some("application/problem+json"));
+    assert_eq!(v["code"], "frozen_horizon");
+    assert_eq!(v["item_ids"][0], "B");
+    assert!(v["frozen_until_ns"].as_i64().unwrap() >= 35 * S);
+    assert_eq!(ctl.playlist().revision, 1);
+    // with take: applied, effect took
+    let mut b: Value = serde_json::from_slice(&patch_replace("B", "D")).unwrap();
+    b["take"] = true.into();
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        body(b),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["effects"][0]["kind"], "took");
+}
+
+#[tokio::test]
+async fn s3_conflict_missing_and_malformed_if_match() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+    let a = || app_with(None, ctl.clone());
+    let (s, _, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        patch_replace("C", "D"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        patch_replace("C", "E"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str(), v["current_revision"].as_u64()),
+        (StatusCode::CONFLICT, Some("revision_conflict"), Some(2))
+    );
+    let (s, v, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[],
+        patch_replace("C", "E"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (
+            StatusCode::PRECONDITION_REQUIRED,
+            Some("precondition_required")
+        )
+    );
+    for bad in ["W/\"2\"", "abc", "\"2"] {
+        let (s, v, _, _) = call_h(
+            a(),
+            "PATCH",
+            "/playlist",
+            None,
+            &[("if-match", bad)],
+            patch_replace("C", "E"),
+        )
+        .await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_json")),
+            "{bad}"
+        );
+    }
+    let (s, v, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "2")],
+        b"{not json".to_vec(),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_json"))
+    );
+}
+
+#[tokio::test]
+async fn put_replaces_playlist_and_unknown_item_is_404() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+    let a = || app_with(None, ctl.clone());
+    let (s, _, _, _) = call_h(
+        a(),
+        "PUT",
+        "/playlist",
+        None,
+        &[],
+        body(playlist_json(&[("A", 30)])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_REQUIRED);
+    let (s, v, _, _) = call_h(
+        a(),
+        "PUT",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        body(playlist_json(&[("A", 30), ("B", 30), ("X", 30)])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ctl.playlist().items[2].id, "X");
+    let (s, v, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "2")],
+        patch_replace("nope", "D"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("unknown_item"))
+    );
+    let (s, v, _, _) = call_h(
+        a(),
+        "PUT",
+        "/playlist",
+        None,
+        &[("if-match", "2")],
+        body(serde_json::json!({"id":"p","items":[]})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_playlist"))
+    );
+}
+
+#[tokio::test]
+async fn s4_take_and_s5_cut_answer_202() {
+    let ctl = Fake::new(&[("A", 60), ("B", 30), ("C", 30)]);
+    ctl.set_now(10);
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "POST",
+        "/take",
+        None,
+        &[],
+        body(serde_json::json!({"item_id":"C"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (
+            StatusCode::PRECONDITION_REQUIRED,
+            Some("precondition_required")
+        )
+    );
+    for (hdr, bd) in [
+        (
+            vec![("if-match", "\"1\"")],
+            serde_json::json!({"item_id":"C"}),
+        ),
+        (vec![], serde_json::json!({"item_id":"C","if_match":1})),
+    ] {
+        let ctl = Fake::new(&[("A", 60), ("B", 30), ("C", 30)]);
+        ctl.set_now(10);
+        let (s, v, _, _) = call_h(app_with(None, ctl), "POST", "/take", None, &hdr, body(bd)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        assert_eq!(v["effects"][0]["kind"], "took");
+        assert_eq!(v["effects"][0]["item_id"], "C");
+    }
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "POST",
+        "/take",
+        None,
+        &[("if-match", "1")],
+        body(serde_json::json!({"item_id":"zzz"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("unknown_item"))
+    );
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "POST",
+        "/cut",
+        None,
+        &[("if-match", "1")],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    assert!(v["expected_at_ns"].is_i64() || v["expected_at_ns"].is_null());
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl),
+        "POST",
+        "/cut",
+        None,
+        &[("if-match", "7")],
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("revision_conflict"))
+    );
+}
+
+#[tokio::test]
+async fn preflight_errors_map_to_item_gone_and_unsupported() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30), ("C", 30)]);
+    ctl.gone.lock().unwrap().push("D".into());
+    let a = || app_with(None, ctl.clone());
+    let (s, v, _, _) = call_h(
+        a(),
+        "PATCH",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        patch_replace("C", "D"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str(), v["item_id"].as_str()),
+        (StatusCode::CONFLICT, Some("item_gone"), Some("D"))
+    );
+    let mut it = item_json("E", 30);
+    it["tams"]["audio_flows"] = serde_json::json!(["00000000-0000-0000-0000-000000000002"]);
+    let b = body(serde_json::json!({"op":"replace_item","item_id":"C","item":it}));
+    let (s, v, _, _) = call_h(a(), "PATCH", "/playlist", None, &[("if-match", "1")], b).await;
+    assert_eq!(
+        (s, v["code"].as_str(), v["feature"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("unsupported"),
+            Some("audio_flows")
+        )
+    );
+}
+
+#[tokio::test]
+async fn status_and_events() {
+    let ctl = Fake::new(&[("A", 30), ("B", 30)]);
+    ctl.set_now(3);
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "GET",
+        "/status",
+        None,
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["revision"], 1);
+    assert_eq!(v["on_air"]["slot"]["item_id"], "A");
+    let (s, v, _, _) = call_h(
+        app_with(None, ctl.clone()),
+        "GET",
+        "/events?since=0",
+        None,
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!((s, v.is_array()), (StatusCode::OK, true));
+    let (s, _, _, _) = call_h(
+        app_with(None, ctl),
+        "GET",
+        "/events?since=x",
+        None,
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -135,7 +633,7 @@ async fn bearer_token_protects_control_routes_only() {
         vec![],
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_IMPLEMENTED); // authorised, reaches the stub
+    assert_eq!(s, StatusCode::OK);
     let (s, _, _) = call(app(Some("s3cret")), "GET", "/health", None, vec![]).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _, _) = call(app(Some("s3cret")), "GET", "/openapi.json", None, vec![]).await;
@@ -143,35 +641,42 @@ async fn bearer_token_protects_control_routes_only() {
 }
 
 #[tokio::test]
-async fn oversized_body_is_413_problem_json() {
-    // The 501 stubs do not read the body; the limit applies once handlers extract it.
-    // Exercise the normaliser directly with a body-reading route.
-    use axum::routing::post;
-    let r: Router = Router::new()
-        .route("/x", post(|_b: axum::body::Bytes| async {}))
-        .layer(DefaultBodyLimit::max(16))
-        .layer(from_fn(auth::log_and_normalize));
-    let (s, v, ct) = call(r, "POST", "/x", None, vec![b'a'; 64]).await;
+async fn oversized_body_is_413_problem_json_on_the_real_router() {
+    let big = vec![b'a'; MAX_BODY_BYTES + 10];
+    let (s, v, ct, _) = call_h(
+        app(None),
+        "PUT",
+        "/playlist",
+        None,
+        &[("if-match", "1")],
+        big,
+    )
+    .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(ct.as_deref(), Some("application/problem+json"));
     assert_eq!(v["code"], "payload_too_large");
 }
 
 #[tokio::test]
-async fn ready_reflects_pipeline_state() {
+async fn control_routes_are_503_until_the_pipeline_is_up() {
     let cfg = ControlConfig::default();
-    let (s, v, _) = call(
-        router::<NoControl>(&cfg, None),
-        "GET",
-        "/ready",
-        None,
-        vec![],
-    )
-    .await;
+    let (s, v, _) = call(router::<Fake>(&cfg, None), "GET", "/status", None, vec![]).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("not_ready"))
+    );
+    let (s, v, _) = call(router::<Fake>(&cfg, None), "GET", "/ready", None, vec![]).await;
     assert_eq!(
         (s, v["code"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("not_ready"))
     );
     let (s, _, _) = call(app(None), "GET", "/ready", None, vec![]).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[test]
+fn problem_bodies_never_contain_secrets() {
+    let e = ApiError::unauthorized();
+    let text = e.body().to_string();
+    assert!(!text.to_lowercase().contains("bearer s3cret"));
 }

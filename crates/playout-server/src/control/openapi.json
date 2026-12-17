@@ -83,7 +83,7 @@
             "name": "If-Match",
             "in": "header",
             "required": true,
-            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "description": "Current playlist revision as a strong ETag, e.g. \"7\" (quoted, as returned in ETag). Unquoted 7 is also accepted. Missing: 428.",
             "schema": {
               "type": "string"
             }
@@ -216,7 +216,7 @@
             "name": "If-Match",
             "in": "header",
             "required": true,
-            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "description": "Current playlist revision as a strong ETag, e.g. \"7\" (quoted, as returned in ETag). Unquoted 7 is also accepted. Missing: 428.",
             "schema": {
               "type": "string"
             }
@@ -230,7 +230,8 @@
                 "$ref": "#/components/schemas/EditOp"
               }
             }
-          }
+          },
+          "description": "Flattened EditRequest: {\"op\":\"replace_item\",\"item_id\":..,\"item\":{..},\"take\":false}. Revision comes from If-Match only."
         },
         "responses": {
           "401": {
@@ -473,7 +474,7 @@
             "name": "If-Match",
             "in": "header",
             "required": true,
-            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "description": "Current playlist revision as a strong ETag, e.g. \"7\" (quoted, as returned in ETag). Unquoted 7 is also accepted. Missing: 428.",
             "schema": {
               "type": "string"
             }
@@ -1107,6 +1108,12 @@
               "type": "string"
             },
             "description": "Pre-flight result unknown (network/token/5xx); edit applied anyway."
+          },
+          "expected_at_ns": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Timeline ns at which the take/cut is expected on air (frame aligned); equals effects[0].expected_at_ns."
           }
         }
       },
@@ -1118,13 +1125,12 @@
             "format": "int64"
           },
           "on_air": {
-            "type": "object",
-            "nullable": true
+            "$ref": "#/components/schemas/OnAir"
           },
           "next": {
             "type": "array",
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/OnAir"
             }
           },
           "frozen_until_ns": {
@@ -1153,6 +1159,12 @@
           "taking": {
             "type": "object",
             "nullable": true
+          },
+          "expected_at_ns": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Present while a take is pending (taking != null)."
           }
         }
       },
@@ -1173,14 +1185,65 @@
             "format": "int64"
           },
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "item_started",
+              "item_ended",
+              "item_skipped",
+              "fill_started",
+              "fill_ended",
+              "looped",
+              "playlist_ended",
+              "cut_to",
+              "item_truncated",
+              "hard_time_missed",
+              "take_timed_out",
+              "live_starved",
+              "live_resumed",
+              "live_resynced",
+              "edit_applied",
+              "edit_rejected",
+              "cue_sent",
+              "cue_cancel",
+              "cue_missed",
+              "force_idr"
+            ],
+            "description": "snake_case of the scheduler Decision; `late` cues are cue_sent with detail.late=true."
           },
           "item_id": {
             "type": "string",
             "nullable": true
           },
           "detail": {
-            "type": "object"
+            "type": "object",
+            "description": "Keys by kind: reason (cut_to: take|cut|hard_time|edit_take; item_skipped), behind_ns, skipped_ns, expected_at_ns, error_ns (cut_to hard_time), event_id, late, revision."
+          }
+        }
+      },
+      "OnAir": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Item",
+              "Fill"
+            ]
+          },
+          "start_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "end_ns": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       }

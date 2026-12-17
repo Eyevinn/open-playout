@@ -2,10 +2,8 @@
 //!
 //! # Contract types
 //!
-//! [`WindowRequest`] and [`ResolvedWindow`] are the `playout-core` types (re-exported).
-//! [`Preflight`] is defined here exactly as the M3 spec (C2) lists it because the architect
-//! has not landed it in `playout-core` yet; when it does, delete it here and re-export the
-//! core one (identical fields).
+//! [`WindowRequest`], [`ResolvedWindow`] and [`Preflight`] are the `playout-core` types
+//! (re-exported).
 //!
 //! # Semantics
 //!
@@ -31,21 +29,13 @@ use crate::model::SegmentQuery;
 use crate::secret::{redact_url, same_origin};
 use crate::timerange::TimeRange;
 use playout_core::{FlowFormat, MediaSegment, TamsRef};
-pub use playout_core::{ResolvedWindow, WindowRequest};
+pub use playout_core::{Preflight, ResolvedWindow, WindowRequest};
 use reqwest::Url;
 use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
-
-/// Result of [`TamsClient::preflight`] (C2). Local definition, see the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Preflight {
-    pub covers_timerange: bool,
-    pub format_ok: bool,
-    pub segments_found: usize,
-}
 
 impl TamsClient {
     fn check_store(&self, r: &TamsRef, what: &str) -> Result<(), TamsError> {

@@ -32,6 +32,7 @@ Faults (all switchable at runtime through POST /_admin/faults):
   deleted_segments: {"<id>": [idx]}    listed, but GET of the object -> 404 NoSuchKey (retention removed it)
   unlisted_segments: {"<id>": [idx]}   missing from the listing (a hole in the timeline)
   slow_ms: N / object_slow_ms: N       delay every API / object response
+  object_slow_first: {"<id>": ms}     like object_slow_flows but one-shot: only the first object request of that flow after arming (S4b)
   object_slow_flows: {"<id>": ms}      delay object responses of one flow only (S4b: the taken item's first segment arrives late)
   error_500: {"count": N, "scope": "api|objects|all"}   the next N matching requests -> 500
   token_service_fail_first: N          the next N /servicetoken calls -> 503 (flaky token service)
@@ -722,6 +723,12 @@ class Handler(BaseHTTPRequestHandler):
         slow = (st.faults.get("object_slow_flows") or {}).get(ent0[0].id) if ent0 else None
         if slow:
             time.sleep(float(slow) / 1000)
+        once = (st.faults.get("object_slow_first") or {}) if ent0 else {}
+        if ent0 and once.get(ent0[0].id):
+            with st.lock:
+                ms = once.pop(ent0[0].id, None)  # one-shot: only the first object request of the flow after arming
+            if ms:
+                time.sleep(float(ms) / 1000)
         if p.startswith("/objects/") and st.presign["mirror"] and st.fault_hit("primary_url_down"):
             return self._send(503, "<Error><Code>ServiceUnavailable</Code></Error>", "application/xml")
         if self._maybe_fail("objects"):

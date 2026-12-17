@@ -1,40 +1,153 @@
-//! Thin axum handlers. **Phase 0 skeleton:** every control route answers `501 not_implemented`
-//! (problem+json) until implemented in M3a. Handlers must stay thin: parse and validate the HTTP
-//! shape (JSON, `If-Match`), call [`PlayoutControl`](super::PlayoutControl), map errors with
-//! `ApiError::from`.
+//! Thin axum handlers for the control API (contract C4, `docs/milestones/M3.md`).
 //!
-//! Intended behaviour per route (contract C4, `docs/milestones/M3.md`):
-//! * `GET /playlist`: 200, body = playlist JSON, `ETag: "<revision>"`.
-//! * `PUT /playlist`: body = playlist; `If-Match` required (428); 200 `EditApplied` + new `ETag`.
-//! * `PATCH /playlist`: body = one `EditOp` (`{"op":"replace_item",..,"take":false}`); `If-Match` required.
-//! * `POST /take`: body `{item_id, if_match?}` or `If-Match` header; 202 `{expected_at_ns}`.
-//! * `POST /cut`: `If-Match` required; 202.
-//! * `GET /status`: 200 `ControlView`. `GET /events?since=N`: 200 array of `StatusEvent`.
+//! They only parse the HTTP shape (JSON body, `If-Match`), call [`PlayoutControl`] and map errors
+//! with `ApiError::from`. Bodies are read as raw bytes so a malformed body is a 400
+//! `invalid_json` problem rather than a framework error; the 1 MiB limit (413) is a layer.
 
 use super::error::ApiError;
 use super::state::AppState;
-use axum::extract::State;
-use axum::response::IntoResponse;
+use super::PlayoutControl;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use playout_core::control::EditApplied;
+use playout_core::edit::{EditOp, EditRequest};
+use playout_core::Playlist;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-macro_rules! stub {
-    ($($name:ident),* $(,)?) => {
-        $(
-            pub async fn $name<C: super::PlayoutControl>(
-                State(_state): State<Arc<AppState<C>>>,
-            ) -> impl IntoResponse {
-                ApiError::not_implemented()
-            }
-        )*
-    };
+type St<C> = State<Arc<AppState<C>>>;
+
+fn control<C: PlayoutControl>(st: &AppState<C>) -> Result<&Arc<C>, ApiError> {
+    st.control
+        .as_ref()
+        .ok_or_else(|| ApiError::not_ready("playout pipeline is not running yet"))
 }
 
-stub!(
-    get_playlist,
-    put_playlist,
-    patch_playlist,
-    post_take,
-    post_cut,
-    get_status,
-    get_events,
-);
+/// Parse `If-Match`: strong ETag `"7"` or bare `7`. Absent = `None`. Weak (`W/`) or non-numeric = 400.
+pub fn parse_if_match(h: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    let Some(v) = h.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    let s = v
+        .to_str()
+        .map_err(|_| ApiError::invalid_json("If-Match is not valid text"))?
+        .trim();
+    let bad = || ApiError::invalid_json("If-Match must be the playlist revision, e.g. \"7\"");
+    let inner = match s.strip_prefix('"') {
+        Some(rest) => rest.strip_suffix('"').ok_or_else(bad)?,
+        None => s,
+    };
+    inner.parse::<u64>().map(Some).map_err(|_| bad())
+}
+
+fn require_if_match(h: &HeaderMap) -> Result<u64, ApiError> {
+    parse_if_match(h)?.ok_or_else(ApiError::precondition_required)
+}
+
+fn json_error(e: serde_json::Error) -> ApiError {
+    // serde messages describe shape problems only; they never echo secrets.
+    ApiError::invalid_json(e.to_string())
+}
+
+fn with_etag(status: StatusCode, revision: u64, body: &impl Serialize) -> Response {
+    let mut resp = (status, axum::Json(body)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!("\"{revision}\"")) {
+        resp.headers_mut().insert(header::ETAG, v);
+    }
+    resp
+}
+
+/// Success body of edit/take/cut: [`EditApplied`] as JSON.
+fn applied(status: StatusCode, a: &EditApplied) -> Response {
+    with_etag(status, a.revision, a)
+}
+
+pub async fn get_playlist<C: PlayoutControl>(State(st): St<C>) -> Result<Response, ApiError> {
+    let pl = control(&st)?.playlist();
+    Ok(with_etag(StatusCode::OK, pl.revision, &*pl))
+}
+
+pub async fn put_playlist<C: PlayoutControl>(
+    State(st): St<C>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ctl = control(&st)?;
+    let if_match = require_if_match(&headers)?;
+    let playlist: Playlist = serde_json::from_slice(&body).map_err(json_error)?;
+    let take = q.get("take").is_some_and(|v| v == "true" || v == "1");
+    let a = ctl
+        .edit(EditRequest {
+            if_match: Some(if_match),
+            take,
+            op: EditOp::Replace { playlist },
+        })
+        .await?;
+    Ok(applied(StatusCode::OK, &a))
+}
+
+pub async fn patch_playlist<C: PlayoutControl>(
+    State(st): St<C>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ctl = control(&st)?;
+    let if_match = require_if_match(&headers)?;
+    let mut req: EditRequest = serde_json::from_slice(&body).map_err(json_error)?;
+    req.if_match = Some(if_match); // the header is the only source of the revision
+    let a = ctl.edit(req).await?;
+    Ok(applied(StatusCode::OK, &a))
+}
+
+#[derive(Deserialize)]
+struct TakeBody {
+    item_id: String,
+    #[serde(default)]
+    if_match: Option<u64>,
+}
+
+pub async fn post_take<C: PlayoutControl>(
+    State(st): St<C>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let ctl = control(&st)?;
+    let b: TakeBody = serde_json::from_slice(&body).map_err(json_error)?;
+    let if_match = parse_if_match(&headers)?
+        .or(b.if_match)
+        .ok_or_else(ApiError::precondition_required)?;
+    let a = ctl.take(&b.item_id, Some(if_match)).await?;
+    Ok(applied(StatusCode::ACCEPTED, &a))
+}
+
+pub async fn post_cut<C: PlayoutControl>(
+    State(st): St<C>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let ctl = control(&st)?;
+    let if_match = require_if_match(&headers)?;
+    let a = ctl.cut(Some(if_match)).await?;
+    Ok(applied(StatusCode::ACCEPTED, &a))
+}
+
+pub async fn get_status<C: PlayoutControl>(State(st): St<C>) -> Result<Response, ApiError> {
+    let v = control(&st)?.view();
+    Ok(with_etag(StatusCode::OK, v.revision, &v))
+}
+
+pub async fn get_events<C: PlayoutControl>(
+    State(st): St<C>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let since = match q.get("since") {
+        None => 0,
+        Some(s) => s
+            .parse::<u64>()
+            .map_err(|_| ApiError::invalid_json("since must be a non-negative integer"))?,
+    };
+    Ok(axum::Json(control(&st)?.events_since(since)).into_response())
+}

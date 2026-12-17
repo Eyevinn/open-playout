@@ -1,18 +1,22 @@
 //! HTTP control API (contract C4, `docs/milestones/M3.md`; hand-maintained [`openapi.json`](OPENAPI_JSON)).
 //!
-//! **Phase 0 skeleton.** The router, optional bearer auth, request log, problem+json errors, error
-//! mapping and the OpenAPI document are in place; the control handlers answer `501 not_implemented`
-//! until M3a wires them to a [`PlayoutControl`] implementation.
+//! Router, optional bearer auth, request log, problem+json errors, error mapping, the OpenAPI
+//! document and the handlers behind [`PlayoutControl`]. While the pipeline is not up
+//! (`control = None`) control routes answer 503 `not_ready`.
 //!
 //! Handlers stay thin and only talk to [`PlayoutControl`]; `playout-pipeline`'s `PlayoutController`
 //! (contract C3) implements it. Keeping a trait here lets the handlers be tested with a mock,
 //! without GStreamer.
 
 mod auth;
+mod config;
 mod error;
 mod handlers;
+mod pipeline;
 mod state;
 
+#[allow(unused_imports)]
+pub use config::{serve, ControlArgs, Detached};
 #[allow(unused_imports)]
 pub use error::{ApiError, ERROR_CODES};
 #[allow(unused_imports)]
@@ -38,6 +42,7 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Every route of the API as `(method, path)`. A test asserts that each one is documented in
 /// [`OPENAPI_JSON`] and vice versa.
+#[allow(dead_code)] // asserted against openapi.json in tests
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/playlist"),
     ("PUT", "/playlist"),

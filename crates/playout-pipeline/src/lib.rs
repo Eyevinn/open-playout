@@ -4,10 +4,12 @@
 //! * [`ProgramPipeline`]: appsrc -> x264 (CBR) + AAC -> mpegtsmux (CBR, PCR) -> srtsink.
 //! * [`ClipDecoder`]: decodes one clip, validates it against the [`ProgramFormat`].
 //! * [`Playout`]: the engine that re-stamps, fills and feeds the program; exposes status.
-//! * [`SegmentClip`] / [`PlaylistSource`]: M2 clip sources playing TAMS segments (HTTP, presigned
-//!   URLs) and a lazily resolved playlist of them.
+//! * [`SegmentClip`]: plays TAMS segments (HTTP, presigned URLs).
+//! * [`SchedulerDriver`] / [`PlayoutController`]: run the `playout-core` scheduler against a
+//!   commanded [`Playout`] and expose the control surface (M3).
 
 pub mod clip;
+pub mod driver;
 pub mod engine;
 pub mod format;
 pub mod http;
@@ -21,12 +23,14 @@ pub mod status;
 pub use clip::{
     probe, validate, validate_flow_format, ClipDecoder, ClipError, ClipSpec, MediaInfo, QueueSizes,
 };
+pub use driver::{DriverConfig, PlayoutController, SchedulerDriver};
 pub use engine::{
-    ClipOpen, ClipSource, NextClip, OpenCtx, OpenFn, Playout, PlayoutConfig, SingleFile,
+    ClipOpen, ClipSource, EngineClock, EngineCmd, EngineEvent, EngineLink, NextClip, OpenCtx,
+    OpenFn, Playout, PlayoutConfig, SingleFile,
 };
 pub use format::ProgramFormat;
 pub use http::{redact_text, redact_url, HttpConfig, UrlRefresh};
-pub use playlist::{ClipResolver, PlaylistConfig, PlaylistSource, ResolveError};
+pub use playlist::{ClipResolver, ResolveError};
 pub use program::{Output, ProgramConfig, ProgramPipeline};
 pub use segment::{open_clip, open_clip_with, scan_ts_pts, SegmentClip, SegmentConfig, TsPts};
 pub use srt::{SrtConfig, SrtUriError};

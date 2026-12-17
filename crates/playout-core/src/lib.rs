@@ -13,6 +13,7 @@
 pub mod control;
 pub mod edit;
 pub mod grid;
+pub mod rfc3339;
 pub mod scheduler;
 pub mod scte35;
 pub mod timerange;
@@ -88,6 +89,20 @@ pub enum PlaylistError {
         item: String,
         /// The repeated flow id.
         flow: Uuid,
+    },
+    /// A live item (open-ended timerange or `live_edge`) has no positive `duration_ms`.
+    #[error("item {item:?}: live items require duration_ms > 0")]
+    LiveNeedsDuration {
+        /// Item id.
+        item: String,
+    },
+    /// `start_time` is invalid or not allowed here.
+    #[error("item {item:?}: start_time: {reason}")]
+    InvalidStartTime {
+        /// Item id.
+        item: String,
+        /// What is wrong.
+        reason: String,
     },
     /// A SCTE-35 cue failed its sanity check.
     #[error("item {item:?}: scte35 cue {cue_index}: {reason}")]

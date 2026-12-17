@@ -6,6 +6,8 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use playout_core::control::ControlError;
+use playout_core::scheduler::{FillPolicy, SchedulerConfig};
 use playout_core::{MediaSegment, Playlist, PlaylistItem, ResolvedClip};
 use playout_pipeline::*;
 use std::collections::hash_map::DefaultHasher;
@@ -592,11 +594,16 @@ struct MapResolver {
     clips: HashMap<String, ResolvedClip>,
     failing: HashSet<String>,
     calls: Mutex<Vec<String>>,
+    /// Resolve latency per item (cold take tests).
+    delays: HashMap<String, Duration>,
 }
 
 impl ClipResolver for MapResolver {
     async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
         self.calls.lock().unwrap().push(item.id.clone());
+        if let Some(d) = self.delays.get(&item.id) {
+            tokio::time::sleep(*d).await;
+        }
         if self.failing.contains(&item.id) {
             return Err(ResolveError::NotFound(format!("flow of {}", item.id)));
         }
@@ -717,24 +724,37 @@ fn world() -> World {
     }
 }
 
-fn source(
-    w: &World,
-    pl: &Playlist,
-    resolver: MapResolver,
-    cfg: PlaylistConfig,
-) -> (PlaylistSource<MapResolver>, Arc<MapResolver>) {
-    let r = Arc::new(resolver);
-    (
-        PlaylistSource::from_playlist(r.clone(), pl, w.rt.handle().clone(), cfg),
-        r,
-    )
+/// A playlist played by the scheduler driver on a commanded engine writing a TS file.
+struct Run {
+    playout: Playout,
+    _driver: SchedulerDriver<MapResolver>,
+    ctl: PlayoutController,
+    resolver: Arc<MapResolver>,
 }
 
-fn pl_cfg() -> PlaylistConfig {
-    PlaylistConfig {
-        segment: fast_http(),
-        skip_fallback: Duration::from_millis(400),
-        ..PlaylistConfig::default()
+fn start_run(w: &World, pl: &Playlist, resolver: MapResolver, out: &Path) -> Run {
+    let resolver = Arc::new(resolver);
+    let playout = Playout::start_commanded(engine_cfg(out)).unwrap();
+    let (driver, ctl) = SchedulerDriver::start_with(
+        &playout,
+        SchedulerConfig {
+            fill: FillPolicy::Fixed(400_000_000),
+            ..SchedulerConfig::default()
+        },
+        pl.clone(),
+        resolver.clone(),
+        w.rt.handle().clone(),
+        DriverConfig {
+            segment: fast_http(),
+            ..DriverConfig::default()
+        },
+    )
+    .unwrap();
+    Run {
+        playout,
+        _driver: driver,
+        ctl,
+        resolver,
     }
 }
 
@@ -766,7 +786,9 @@ fn three_item_playlist_is_gapless_with_exact_frame_count() {
     );
     let expected_frames = 75 + 70 + 50;
     let pl = playlist(&["a", "b", "c"], false);
-    let (src, resolver) = source(
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run(
         &w,
         &pl,
         MapResolver {
@@ -776,12 +798,11 @@ fn three_item_playlist_is_gapless_with_exact_frame_count() {
                 .collect(),
             failing: Default::default(),
             calls: Default::default(),
+            delays: Default::default(),
         },
-        pl_cfg(),
+        &out,
     );
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out.ts");
-    let p = Playout::start(engine_cfg(&out), src).unwrap();
+    let (p, resolver) = (run.playout, run.resolver);
 
     // Sample the status while on air: item ids, indexes and progress are reported.
     let mut seen: Vec<(String, usize)> = vec![];
@@ -816,7 +837,9 @@ fn three_item_playlist_is_gapless_with_exact_frame_count() {
         "transitions must be gapless: {st:?}"
     );
     assert_eq!(st.underflows, 0, "{st:?}");
-    assert_eq!(*resolver.calls.lock().unwrap(), vec!["a", "b", "c"]);
+    let mut calls = resolver.calls.lock().unwrap().clone();
+    calls.sort();
+    assert_eq!(calls, vec!["a", "b", "c"]);
 
     let ts = analyze_ts(&out);
     assert_eq!(
@@ -855,7 +878,9 @@ fn unresolvable_item_is_skipped_with_fallback_fill() {
         FLOW_BASE + 302 * SEC,
     );
     let pl = playlist(&["a", "b", "c"], false);
-    let (src, resolver) = source(
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run(
         &w,
         &pl,
         MapResolver {
@@ -865,12 +890,11 @@ fn unresolvable_item_is_skipped_with_fallback_fill() {
                 .collect(),
             failing: ["b".to_string()].into(),
             calls: Default::default(),
+            delays: Default::default(),
         },
-        pl_cfg(),
+        &out,
     );
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out.ts");
-    let p = Playout::start(engine_cfg(&out), src).unwrap();
+    let (p, resolver) = (run.playout, run.resolver);
     wait_finished(&p, 60);
     let st = p.wait();
     assert_eq!(st.items_skipped, 1, "{st:?}");
@@ -885,7 +909,10 @@ fn unresolvable_item_is_skipped_with_fallback_fill() {
         .expect("skip event");
     assert_eq!(ev.item_id.as_deref(), Some("b"));
     assert!(ev.message.contains("not found"), "{}", ev.message);
-    assert_eq!(*resolver.calls.lock().unwrap(), vec!["a", "b", "c"]);
+    // Slots are resolved ahead in parallel: the order of the calls is not defined.
+    let mut calls = resolver.calls.lock().unwrap().clone();
+    calls.sort();
+    assert_eq!(calls, vec!["a", "b", "c"]);
     let ts = analyze_ts(&out);
     assert_eq!(ts.video_pts.len(), 50 + 10 + 50);
     assert_continuous(&ts);
@@ -909,7 +936,9 @@ fn playlist_loops_with_continuous_timeline() {
         FLOW_BASE + 101 * SEC + 600_000_000,
     );
     let pl = playlist(&["a", "b"], true);
-    let (src, resolver) = source(
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run(
         &w,
         &pl,
         MapResolver {
@@ -919,12 +948,11 @@ fn playlist_loops_with_continuous_timeline() {
                 .collect(),
             failing: Default::default(),
             calls: Default::default(),
+            delays: Default::default(),
         },
-        pl_cfg(),
+        &out,
     );
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out.ts");
-    let p = Playout::start(engine_cfg(&out), src).unwrap();
+    let (p, resolver) = (run.playout, run.resolver);
     let end = Instant::now() + Duration::from_secs(60);
     while p.status().clips_completed < 5 {
         assert!(Instant::now() < end, "{:?}", p.status());
@@ -940,11 +968,11 @@ fn playlist_loops_with_continuous_timeline() {
         st.fill_video_frames, 0,
         "loop points must be gapless: {st:?}"
     );
-    let calls = resolver.calls.lock().unwrap().clone();
-    assert!(
-        calls.len() >= 5 && calls[..4] == ["a", "b", "a", "b"],
-        "{calls:?}"
-    );
+    let mut calls = resolver.calls.lock().unwrap().clone();
+    assert!(calls.len() >= 5, "{calls:?}");
+    calls.truncate(4);
+    calls.sort();
+    assert_eq!(calls, ["a", "a", "b", "b"]);
     let ts = analyze_ts(&out);
     assert_continuous(&ts);
     // Whole iterations are 25 + 30 frames; the cut at stop is the only partial one.
@@ -1136,4 +1164,448 @@ fn segment_without_any_stream_fails_fast() {
     assert_eq!(d.frames.len(), 100);
     assert_eq!(status.snapshot().segments_failed, 1);
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+/// 33-bit PTS wrap (S13): the first object's PTS crosses 2^33 two seconds in, the second lies
+/// entirely after the wrap (small PTS) while the flow timeline continues. The clip must still
+/// have every frame of both objects exactly once, in order, without fill.
+#[test]
+fn pts_wrap_inside_and_after_an_object_plays_exactly() {
+    init();
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    const WRAP_NS: i64 = 95_443_717_688_889;
+    // Find the muxer's own PTS offset empirically: generate at base 0 and read it.
+    let probe = gen_segment(dir.path(), "probe.ts", "snow", 0);
+    let mux_off = probe.first_pts;
+    // Segment 0 starts 1 s before the wrap, segment 1 right after it (2 s each).
+    let s0 = gen_segment(dir.path(), "w0.ts", "snow", WRAP_NS - mux_off - SEC);
+    let s1 = gen_segment(dir.path(), "w1.ts", "ball", WRAP_NS - mux_off + SEC);
+    // Unwrapped scan: the object that crosses reports its pre-wrap start.
+    assert!((scan_ts_pts(&s0.bytes).video_min.unwrap() - (WRAP_NS - SEC)).abs() < 1_000_000);
+    // Object 1 is entirely after the wrap.
+    assert!(scan_ts_pts(&s1.bytes).video_min.unwrap() < 10 * SEC);
+
+    let server = TestServer::start();
+    let start0 = scan_ts_pts(&s0.bytes).video_min.unwrap();
+    let mut media = vec![];
+    for (k, s) in [&s0, &s1].into_iter().enumerate() {
+        let path = format!("/wrap/{k}.ts");
+        server.route(&path, Route::Body(s.bytes.clone()));
+        let st = start0 + k as i64 * 2 * SEC;
+        media.push(MediaSegment {
+            object_id: format!("wrap-{k}"),
+            urls: vec![server.url(&path)],
+            start_ns: st,
+            end_ns: st + 2 * SEC,
+            ts_offset_ns: 0, // gateway 0.3.0: PTS is on the flow timeline
+            object_range_ns: None,
+        });
+    }
+    let c = clip("wrap", media, start0, start0 + 4 * SEC);
+    let status = StatusHandle::default();
+    let dec = open(&c, &fast_http(), &status).unwrap();
+    let d = drain(&dec);
+    assert_eq!(d.frames.len(), 100);
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    let want: Vec<u64> = s0.frames.iter().chain(&s1.frames).copied().collect();
+    assert_eq!(got, want);
+    assert_eq!(d.audio_samples, 192_000);
+    let st = status.snapshot();
+    assert_eq!(st.fill_video_frames + st.segments_failed, 0, "{st:?}");
+}
+
+// ---------------------------------------------------------------------------------
+// Scheduler driver: take, cut, edits (M3a)
+// ---------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Black,
+    Snow,
+    White,
+}
+
+/// Decodes the produced TS and classifies every frame by mean luma. Returns (pts, look).
+fn looks(path: &Path) -> Vec<(i64, Look)> {
+    let desc = format!(
+        "filesrc location={} ! tsdemux ! h264parse ! avdec_h264 ! videoconvert \
+         ! video/x-raw,format=GRAY8 ! appsink name=s sync=false",
+        path.display()
+    );
+    let p = gst::parse::launch(&desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let got: Arc<Mutex<Vec<(i64, Look)>>> = Default::default();
+    let sink = p
+        .by_name("s")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    let g = got.clone();
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |s| {
+                let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let buf = sample.buffer().unwrap();
+                let map = buf.map_readable().unwrap();
+                let d = map.as_slice();
+                let mean = d.iter().step_by(97).map(|b| *b as u64).sum::<u64>()
+                    / d.iter().step_by(97).count().max(1) as u64;
+                let look = if mean < 50 {
+                    Look::Black
+                } else if mean < 180 {
+                    Look::Snow
+                } else {
+                    Look::White
+                };
+                g.lock()
+                    .unwrap()
+                    .push((buf.pts().unwrap().nseconds() as i64, look));
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    run_to_eos(&p);
+    let v = got.lock().unwrap().clone();
+    v
+}
+
+/// Indexes of the frames where the look changes, with the new look.
+fn changes(v: &[(i64, Look)]) -> Vec<(usize, Look)> {
+    v.windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0].1 != w[1].1)
+        .map(|(i, w)| (i + 1, w[1].1))
+        .collect()
+}
+
+fn white_seg() -> &'static Seg {
+    static W: OnceLock<Seg> = OnceLock::new();
+    W.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        gen_segment(dir.path(), "white.ts", "white", 0)
+    })
+}
+
+fn publish_n(
+    server: &TestServer,
+    item: &str,
+    seg: &Seg,
+    n: usize,
+    flow_base: i64,
+) -> Vec<MediaSegment> {
+    publish(server, item, &vec![seg; n], flow_base)
+}
+
+/// Item `id` of `secs` seconds (multiple of 2) built from one repeated segment.
+fn seg_clip(w: &World, id: &str, seg: &Seg, secs: i64, base: i64) -> ResolvedClip {
+    clip(
+        id,
+        publish_n(&w.server, id, seg, (secs / 2) as usize, base),
+        base,
+        base + secs * SEC,
+    )
+}
+
+fn resolver_of(clips: Vec<ResolvedClip>, delays: &[(&str, u64)]) -> MapResolver {
+    MapResolver {
+        clips: clips.into_iter().map(|c| (c.item_id.clone(), c)).collect(),
+        failing: Default::default(),
+        calls: Default::default(),
+        delays: delays
+            .iter()
+            .map(|(k, v)| (k.to_string(), Duration::from_millis(*v)))
+            .collect(),
+    }
+}
+
+fn item_started_ns(ctl: &PlayoutController, id: &str) -> Option<i64> {
+    ctl.events_since(0)
+        .iter()
+        .find(|e| e.kind == "item_started" && e.item_id.as_deref() == Some(id))
+        .map(|e| e.at_ns)
+}
+
+fn wait_for(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn cfg_short() -> SchedulerConfig {
+    SchedulerConfig {
+        preroll_lead_ns: 2 * SEC,
+        horizon: playout_core::edit::FrozenHorizon {
+            duration_ns: 3 * SEC,
+        },
+        ..SchedulerConfig::default()
+    }
+}
+
+fn start_run_cfg(
+    w: &World,
+    pl: &Playlist,
+    r: MapResolver,
+    out: &Path,
+    cfg: SchedulerConfig,
+) -> Run {
+    let resolver = Arc::new(r);
+    let playout = Playout::start_commanded(engine_cfg(out)).unwrap();
+    let (driver, ctl) = SchedulerDriver::start_with(
+        &playout,
+        cfg,
+        pl.clone(),
+        resolver.clone(),
+        w.rt.handle().clone(),
+        DriverConfig {
+            segment: fast_http(),
+            ..DriverConfig::default()
+        },
+    )
+    .unwrap();
+    Run {
+        playout,
+        _driver: driver,
+        ctl,
+        resolver,
+    }
+}
+
+/// Cut and take of a pre-rolled item land on the announced frame, within the latency budget, and the
+/// output stays one continuous grid (no gap, no repeated frame).
+#[test]
+fn cut_and_take_land_on_the_announced_frame() {
+    let _g = serial();
+    let w = world();
+    let snow = &pool()[0];
+    let white = white_seg();
+    // A (snow 8 s), B (white 4 s), C (snow 4 s), D (white 4 s): all pre-rolled from the start window.
+    let a = seg_clip(&w, "a", snow, 8, FLOW_BASE);
+    let b = seg_clip(&w, "b", white, 4, FLOW_BASE + 100 * SEC);
+    let c = seg_clip(&w, "c", snow, 4, FLOW_BASE + 200 * SEC);
+    let d = seg_clip(&w, "d", white, 4, FLOW_BASE + 300 * SEC);
+    let pl = playlist(&["a", "b", "c", "d"], false);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let cfg = SchedulerConfig {
+        max_lookahead: 3,
+        ..SchedulerConfig::default()
+    };
+    let run = start_run_cfg(&w, &pl, resolver_of(vec![a, b, c, d], &[]), &out, cfg);
+    let ctl = run.ctl.clone();
+    wait_for(20, "a on air", || item_started_ns(&ctl, "a").is_some());
+    let t0 = item_started_ns(&ctl, "a").unwrap();
+    wait_for(20, "a position 2 s", || ctl.view().now_ns >= t0 + 2 * SEC);
+    // Cut a -> b.
+    let before = ctl.view().now_ns;
+    let rev = ctl.playlist().revision;
+    let r = run.resolver.clone();
+    let cut = w.rt.block_on(ctl.cut(Some(rev))).unwrap();
+    let cut_at = cut
+        .expected_at_ns
+        .expect("cut of a pre-rolled item knows its time");
+    assert!(
+        cut_at - before <= 500_000_000,
+        "cut latency {} ms",
+        (cut_at - before) / 1_000_000
+    );
+    assert_eq!(cut_at % FRAME, 0, "frame aligned");
+    // Wait until b is on air for 1 s, then take d (skipping c).
+    wait_for(20, "b started", || item_started_ns(&ctl, "b").is_some());
+    let b_start = item_started_ns(&ctl, "b").unwrap();
+    assert!(
+        (b_start - cut_at).abs() <= FRAME,
+        "b started {b_start}, announced {cut_at}"
+    );
+    wait_for(20, "b 1 s", || ctl.view().now_ns >= b_start + SEC);
+    let take = w.rt.block_on(ctl.take("d", Some(rev))).unwrap();
+    let take_at = take.expected_at_ns.expect("warm take knows its time");
+    wait_for(30, "finished", || run.playout.is_finished());
+    let _ = r;
+    let looks = looks(&out);
+    let t_of = |frame: usize| t0 + frame as i64 * FRAME;
+    let ch = changes(&looks);
+    // snow -> white (cut), white -> white (take of d: same look, so not visible) ...
+    assert_eq!(ch.first().map(|c| c.1), Some(Look::White), "{ch:?}");
+    let first = ch[0].0;
+    assert!(
+        (t_of(first) - cut_at).abs() <= FRAME,
+        "cut seen at {} announced {cut_at}",
+        t_of(first)
+    );
+    // The whole output is one continuous grid.
+    for w in looks.windows(2) {
+        assert_eq!(w[1].0 - w[0].0, FRAME, "PTS gap at {}", w[0].0);
+    }
+    // a: 2 s + latency, b: from cut until take (c skipped, d plays 4 s): total frames = cut frame + 1 s of b
+    // + whatever up to take + 4 s of d.
+    let total = looks.len() as i64;
+    let expect = (take_at - t0) / FRAME + 100;
+    assert!(
+        (total - expect).abs() <= 1,
+        "total {total} frames, expected {expect}"
+    );
+    assert!(
+        looks.iter().all(|l| l.1 != Look::Black),
+        "no fill expected for pre-rolled items"
+    );
+    let ev = ctl.events_since(0);
+    assert!(ev
+        .iter()
+        .any(|e| e.kind == "item_skipped" && e.item_id.as_deref() == Some("c")));
+}
+
+/// A take of an item that is not pre-rolled and resolves slowly: the on-air item plays on until the
+/// take timeout, then black/silence fills until the item is ready; the output never stops.
+#[test]
+fn cold_take_fills_with_black_until_ready() {
+    let _g = serial();
+    let w = world();
+    let snow = &pool()[0];
+    let white = white_seg();
+    let a = seg_clip(&w, "a", snow, 10, FLOW_BASE);
+    let b = seg_clip(&w, "b", snow, 2, FLOW_BASE + 100 * SEC);
+    let c = seg_clip(&w, "c", snow, 2, FLOW_BASE + 200 * SEC);
+    let d = seg_clip(&w, "d", white, 2, FLOW_BASE + 300 * SEC);
+    let pl = playlist(&["a", "b", "c", "d"], false);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let cfg = SchedulerConfig {
+        take_timeout_ns: SEC,
+        ..SchedulerConfig::default()
+    };
+    // d resolves in 2.5 s: more than the 1 s take timeout.
+    let run = start_run_cfg(
+        &w,
+        &pl,
+        resolver_of(vec![a, b, c, d], &[("d", 2_500)]),
+        &out,
+        cfg,
+    );
+    let ctl = run.ctl.clone();
+    wait_for(20, "a on air", || item_started_ns(&ctl, "a").is_some());
+    let t0 = item_started_ns(&ctl, "a").unwrap();
+    wait_for(20, "a 1 s", || ctl.view().now_ns >= t0 + SEC);
+    let rev = ctl.playlist().revision;
+    let take = w.rt.block_on(ctl.take("d", Some(rev))).unwrap();
+    assert_eq!(
+        take.expected_at_ns, None,
+        "cold take: start unknown at request time"
+    );
+    wait_for(30, "finished", || run.playout.is_finished());
+    let ev = ctl.events_since(0);
+    assert!(ev.iter().any(|e| e.kind == "take_timed_out"), "{ev:?}");
+    let looks = looks(&out);
+    for w in looks.windows(2) {
+        assert_eq!(w[1].0 - w[0].0, FRAME, "output must stay continuous");
+    }
+    let ch = changes(&looks);
+    // snow -> black (timeout) -> white (d ready).
+    let seq: Vec<Look> = ch.iter().map(|c| c.1).collect();
+    assert_eq!(seq, vec![Look::Black, Look::White], "{ch:?}");
+    let black_frames = (ch[1].0 - ch[0].0) as i64;
+    assert!(
+        (black_frames * FRAME - 1_500_000_000).abs() < 600_000_000,
+        "~1.5 s of black expected, got {} frames",
+        black_frames
+    );
+    let white_frames = looks.len() - ch[1].0;
+    assert_eq!(white_frames, 50, "d plays its full 2 s");
+    assert!(run.playout.status().fill_video_frames >= black_frames as u64);
+}
+
+/// Edits: before the horizon they apply; inside it they are rejected, with a stale revision too.
+#[test]
+fn edits_before_and_inside_the_horizon() {
+    use playout_core::edit::{EditOp, EditRejection, EditRequest};
+    let _g = serial();
+    let w = world();
+    let snow = &pool()[0];
+    let white = white_seg();
+    let a = seg_clip(&w, "a", snow, 8, FLOW_BASE);
+    let b = seg_clip(&w, "b", snow, 2, FLOW_BASE + 100 * SEC);
+    let b2 = seg_clip(&w, "b2", white, 2, FLOW_BASE + 200 * SEC);
+    let pl = playlist(&["a", "b"], false);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run_cfg(&w, &pl, resolver_of(vec![a, b, b2], &[]), &out, cfg_short());
+    let ctl = run.ctl.clone();
+    wait_for(20, "a on air", || item_started_ns(&ctl, "a").is_some());
+    let t0 = item_started_ns(&ctl, "a").unwrap();
+    wait_for(20, "t0+1 s", || ctl.view().now_ns >= t0 + SEC);
+    let mut b2_item = pl.items[1].clone();
+    b2_item.id = "b2".into();
+    let edit = |rev: Option<u64>, item_id: &str, item: PlaylistItem| EditRequest {
+        if_match: rev,
+        take: false,
+        op: EditOp::ReplaceItem {
+            item_id: item_id.into(),
+            item,
+        },
+    };
+    // Stale revision.
+    let e =
+        w.rt.block_on(ctl.edit(edit(Some(7), "b", b2_item.clone())))
+            .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ControlError::Rejected(EditRejection::RevisionMismatch { current: 0 })
+        ),
+        "{e:?}"
+    );
+    // Before the horizon: applied, revision 2, pre-flight unknown (default resolver) = unverified.
+    let ok =
+        w.rt.block_on(ctl.edit(edit(Some(0), "b", b2_item.clone())))
+            .unwrap();
+    assert_eq!(ok.revision, 1);
+    assert_eq!(ok.unverified_items, vec!["b2"]);
+    assert_eq!(ctl.playlist().items[1].id, "b2");
+    assert_eq!(ctl.playlist().revision, 1);
+    // Inside the horizon (b2 starts at 8 s, horizon 3 s): rejected, nothing changes.
+    wait_for(20, "t0+6 s", || ctl.view().now_ns >= t0 + 6 * SEC);
+    let mut b3 = b2_item.clone();
+    b3.id = "b3".into();
+    let e =
+        w.rt.block_on(ctl.edit(edit(Some(1), "b2", b3)))
+            .unwrap_err();
+    match e {
+        ControlError::Rejected(EditRejection::TouchesFrozenItems { item_ids, .. }) => {
+            assert_eq!(item_ids, vec!["b2"])
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ctl.playlist().revision, 1);
+    wait_for(30, "finished", || run.playout.is_finished());
+    // Output: a (200 frames snow) then b2 (white, 50 frames), gapless.
+    let looks = looks(&out);
+    assert_eq!(looks.len(), 250);
+    let ch = changes(&looks);
+    assert_eq!(ch, vec![(200, Look::White)], "{ch:?}");
+    for w in looks.windows(2) {
+        assert_eq!(w[1].0 - w[0].0, FRAME);
+    }
+    assert_eq!(item_started_ns(&ctl, "b2").unwrap() - t0, 8 * SEC);
+    // The recorded event log replays to the same decisions (incident replay).
+    let dec = playout_core::scheduler::replay(pl, cfg_short(), &ctl.event_log()).unwrap();
+    use playout_core::scheduler::Decision;
+    assert_eq!(
+        dec.iter()
+            .filter(|d| matches!(d, Decision::EditApplied { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        dec.iter()
+            .filter(|d| matches!(d, Decision::EditRejected { .. }))
+            .count(),
+        2
+    );
+    assert!(dec
+        .iter()
+        .any(|d| matches!(d, Decision::ItemStarted { slot, .. } if slot.item_id == "b2")));
 }

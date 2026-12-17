@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 /// Every stable error `code` the control API can return. The OpenAPI document must list all of them
 /// (checked by a test).
+#[allow(dead_code)] // asserted against openapi.json in tests
 pub const ERROR_CODES: &[&str] = &[
     "invalid_json",
     "unauthorized",
@@ -81,7 +82,7 @@ impl ApiError {
             "If-Match header with the current playlist revision is required",
         )
     }
-    /// 501 `not_implemented` (Phase 0 handler stubs).
+    /// 501 `not_implemented`.
     pub fn not_implemented() -> Self {
         Self::new(
             StatusCode::NOT_IMPLEMENTED,

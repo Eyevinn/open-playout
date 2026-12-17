@@ -16,7 +16,7 @@ def max_gap(path, skip_first=0.0):
     if len(ts) < 2:
         return 0.0, 0.0
     t0 = ts[0] + skip_first
-    ts = [t for t in ts if t >= t0]
+    ts = [t for t in ts if t >= t0][:-1]  # the last read is the end-of-stream drain (srt-live-transmit flushes the tail late)
     gaps = [(b - a, a - ts[0]) for a, b in zip(ts, ts[1:])]
     return (max(gaps) if gaps else (0.0, 0.0))
 

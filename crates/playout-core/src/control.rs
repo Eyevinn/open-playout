@@ -41,6 +41,8 @@ pub struct EditApplied {
     pub frozen_until_ns: i64,
     /// On-air effects.
     pub effects: Vec<EditEffect>,
+    /// Convenience copy of `effects[0].expected_at_ns` (take/cut/take-edit), `None` if nothing changes on air.
+    pub expected_at_ns: Option<i64>,
     /// Items whose pre-flight result was unknown (network/token/5xx); applied anyway.
     pub unverified_items: Vec<String>,
 }

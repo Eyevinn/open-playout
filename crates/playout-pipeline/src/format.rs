@@ -94,6 +94,19 @@ impl fmt::Display for ProgramFormat {
 }
 
 impl ProgramFormat {
+    /// The program format as a flow description (what a conforming TAMS flow must match).
+    pub fn flow_format(&self) -> playout_core::FlowFormat {
+        playout_core::FlowFormat {
+            width: Some(self.width),
+            height: Some(self.height),
+            frame_rate: Some((self.fps_num, self.fps_den)),
+            video_codec: Some("video/h264".into()),
+            container: Some("video/mp2t".into()),
+            audio_channels: Some(self.channels),
+            audio_sample_rate: Some(self.sample_rate),
+        }
+    }
+
     /// Raw video caps fed to the program (I420, fixed size and rate).
     pub fn video_caps(&self) -> gst::Caps {
         gst::Caps::builder("video/x-raw")

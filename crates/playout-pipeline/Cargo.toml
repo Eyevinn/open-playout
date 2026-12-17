@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 playout-core = { path = "../playout-core" }
 tokio.workspace = true
+serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 gstreamer.workspace = true
 gstreamer-app.workspace = true

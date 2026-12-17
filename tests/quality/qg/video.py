@@ -305,13 +305,14 @@ def check(ts, cfg, rep, path):
               (f"nal_hrd present: bit_rate {hrd['bit_rate'][0]/1000:.0f} kbit/s, cpb_size {hrd['cpb_size'][0]/1000:.0f} kbit, cbr_flag={hrd['cbr'][0]}" if hrd else
                "no HRD parameters in SPS" + (f" (x264 reports: {_x264_hrd(aus)})" if _x264_hrd(aus) else "")),
               standard=H264 + "Annex C/E.1.2; ETSI TS 101 154 (HRD conformance)")
+    cpb_kbit = c.expected_cpb_kbit if getattr(c, "expected_cpb_kbit", 0) else c.expected_bitrate_kbps * getattr(c, "expected_vbv_ms", 1000) / 1000.0
     if hrd:
         R, B, cbr = hrd["bit_rate"][0], hrd["cpb_size"][0], all(hrd["cbr"])
         src = "SPS HRD"
-        rep.check("video.hrd_params", S, f"HRD bit_rate = {c.expected_bitrate_kbps} kbit/s, cpb_size = {c.expected_cpb_kbit} kbit", R == c.expected_bitrate_kbps * 1000 and abs(B - c.expected_cpb_kbit * 1000) <= 1000 * 0.05 * c.expected_cpb_kbit,
+        rep.check("video.hrd_params", S, f"HRD bit_rate = {c.expected_bitrate_kbps} kbit/s, cpb_size = {cpb_kbit:.0f} kbit", R == c.expected_bitrate_kbps * 1000 and abs(B - cpb_kbit * 1000) <= 1000 * 0.05 * cpb_kbit,
                   f"bit_rate {R/1000:.0f} kbit/s, cpb_size {B/1000:.0f} kbit", standard="encoder configuration (program.rs)")
     else:
-        R, B, cbr = c.expected_bitrate_kbps * 1000, c.expected_cpb_kbit * 1000, None
+        R, B, cbr = c.expected_bitrate_kbps * 1000, cpb_kbit * 1000, None
         src = "configured rate/buffer (no HRD in SPS)"
     if len(aus) >= 10:
         sim = hrd_simulate(aus, sps, R, B, cbr, c.hrd_slack_bits)

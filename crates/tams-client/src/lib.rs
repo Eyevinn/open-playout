@@ -40,7 +40,8 @@ pub use model::{
 };
 pub use secret::{redact_url, Secret};
 pub use timerange::{format_timestamp, parse_timestamp, TimeRange, TimeRangeError, NS_PER_SEC};
-pub use window::Preflight;
 
 // Re-export the shared contract types for convenience.
-pub use playout_core::{FlowFormat, MediaSegment, ResolvedClip, ResolvedWindow, WindowRequest};
+pub use playout_core::{
+    FlowFormat, MediaSegment, Preflight, ResolvedClip, ResolvedWindow, WindowRequest,
+};

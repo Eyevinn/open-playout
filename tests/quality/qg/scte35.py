@@ -202,6 +202,36 @@ def check(ts, cfg, rep):
         for ev in p["events"]:
             ev = dict(ev, adj=p["pts_adjustment"], arrival=ts.t(s.pkt), cmd=p["command"], tier=p["tier"])
             events.append(ev)
+    # --- cancel: every splice_event_cancel must refer to an event_id announced earlier and arrive before that event's splice point
+    cancels = [e for e in events if e.get("cancel")]
+    if cancels:
+        bad = []
+        for cx in cancels:
+            orig = [e for e in events if e.get("event_id") == cx["event_id"] and not e.get("cancel") and e["arrival"] <= cx["arrival"]]
+            if not orig:
+                bad.append(f"cancel of event {cx['event_id']} at t={cx['arrival'] - t0:.2f}s without an earlier announcement")
+                continue
+            sp = orig[0].get("pts_time")
+            if sp is not None and vp:
+                spts = _wrapfix(((sp + orig[0]["adj"]) % WRAP33) / 90000.0, ts.t(ts.total // 2))
+                if cx["arrival"] > spts:
+                    bad.append(f"cancel of event {cx['event_id']} arrives after its splice point")
+        rep.check("scte35.cancel", S, "splice_event_cancel refers to an announced event and precedes its splice point", not bad,
+                  "; ".join(bad) if bad else f"{len(cancels)} cancel section(s) valid", standard=STD + "s.9.7.3 (splice_event_cancel_indicator)")
+    else:
+        rep.na("scte35.cancel", S, "splice_event_cancel sections", "no cancel sections in the capture")
+    # --- heartbeat: with null_interval_ms > 0 splice_null sections must repeat at that interval
+    ni = getattr(c, "null_interval_ms", 0)
+    if ni:
+        nulls = [ts.t(s.pkt) - t0 for s, p in parsed if p.get("command_type") == 0x00]
+        gaps = [b2 - a2 for a2, b2 in zip(nulls, nulls[1:])]
+        tolms = getattr(c, "null_interval_tolerance_ms", 100)
+        badg = [g for g in gaps if abs(g * 1000 - ni) > tolms]
+        rep.check("scte35.null_interval", S, f"splice_null heartbeat every {ni} ms (+-{tolms} ms)", len(nulls) >= 2 and not badg,
+                  f"{len(nulls)} heartbeats, {len(badg)} off-interval (worst {max(gaps, key=lambda g: abs(g * 1000 - ni)) * 1000:.0f} ms)" if gaps else f"{len(nulls)} heartbeat(s): too few",
+                  standard="SCTE 35 s.8.1 / operational practice")
+    else:
+        rep.na("scte35.null_interval", S, "splice_null heartbeat", "null_interval_ms = 0 (heartbeat disabled)")
     timed = [e for e in events if e.get("pts_time") is not None and not e.get("cancel")]
     immediate = [e for e in events if e.get("immediate")]
     if immediate:

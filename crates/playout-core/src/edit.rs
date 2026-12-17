@@ -125,43 +125,327 @@ pub enum EditRejection {
 
 /// Apply `req` to `pl` and return the new playlist with `revision + 1`, or reject it.
 ///
-/// Pure and atomic: on `Err` nothing changed. Accepted iff `req.if_match` (when present) equals
-/// `pl.revision` and the frozen prefix of `view` (ids and content, including cues) is unchanged,
-/// or `req.take` is set. The resulting playlist is validated.
-///
-/// **Phase 0 stub:** always returns [`EditRejection::NotImplemented`].
+/// Pure and atomic: on `Err` nothing changed. Order of checks:
+/// 1. `req.if_match` (when present) must equal `pl.revision` (`RevisionMismatch`);
+/// 2. referenced ids must exist (`UnknownItem`);
+/// 3. the resulting playlist must validate (`Invalid`);
+/// 4. unless `req.take`, the frozen items of `view` must be unchanged in content (ids, timerange,
+///    cues, ...), keep their relative order and stay adjacent to each other (`TouchesFrozenItems`).
+///    New items directly after the last frozen item are allowed.
 pub fn apply(
     pl: &Playlist,
     req: &EditRequest,
     view: &HorizonView,
 ) -> Result<Playlist, EditRejection> {
-    let _ = (pl, req, view);
-    Err(EditRejection::NotImplemented)
+    if let Some(m) = req.if_match {
+        if m != pl.revision {
+            return Err(EditRejection::RevisionMismatch {
+                current: pl.revision,
+            });
+        }
+    }
+    let unknown = |id: &str| EditRejection::UnknownItem {
+        item_id: id.to_string(),
+    };
+    let pos = |id: &str| pl.items.iter().position(|i| i.id == id);
+
+    let mut next = pl.clone();
+    next.revision = pl.revision.saturating_add(1);
+    match &req.op {
+        EditOp::Replace { playlist } => {
+            next.items = playlist.items.clone();
+            next.name = playlist.name.clone();
+            next.loop_playlist = playlist.loop_playlist;
+        }
+        EditOp::Insert { at, items } => {
+            let idx = match at {
+                InsertPosition::Before(id) => pos(id).ok_or_else(|| unknown(id))?,
+                InsertPosition::After(id) => pos(id).ok_or_else(|| unknown(id))? + 1,
+                InsertPosition::Index(i) => {
+                    if *i > pl.items.len() {
+                        return Err(EditRejection::Invalid {
+                            message: format!("insert index {i} is beyond the end"),
+                        });
+                    }
+                    *i
+                }
+            };
+            next.items.splice(idx..idx, items.iter().cloned());
+        }
+        EditOp::Remove { item_ids } => {
+            for id in item_ids {
+                pos(id).ok_or_else(|| unknown(id))?;
+            }
+            next.items.retain(|i| !item_ids.contains(&i.id));
+        }
+        EditOp::ReplaceItem { item_id, item } => {
+            let i = pos(item_id).ok_or_else(|| unknown(item_id))?;
+            next.items[i] = item.clone();
+        }
+        EditOp::Append { items } => next.items.extend(items.iter().cloned()),
+    }
+    next.validate().map_err(|e| EditRejection::Invalid {
+        message: e.to_string(),
+    })?;
+    if !req.take {
+        let touched = touched_frozen(pl, &next, view);
+        if !touched.is_empty() {
+            return Err(EditRejection::TouchesFrozenItems {
+                item_ids: touched,
+                frozen_until_ns: view.frozen_until_ns,
+            });
+        }
+    }
+    Ok(next)
+}
+
+/// Frozen item ids of `old` that `new` removed, changed, reordered or separated by an insertion.
+pub(crate) fn touched_frozen(old: &Playlist, new: &Playlist, view: &HorizonView) -> Vec<String> {
+    let n_old = old.items.len();
+    let n_new = new.items.len();
+    let frozen: Vec<usize> = view
+        .items
+        .iter()
+        .filter(|i| matches!(i.state, crate::scheduler::Editability::Frozen(_)))
+        .map(|i| i.index)
+        .filter(|&i| i < n_old)
+        .collect();
+    let new_idx = |id: &str| new.items.iter().position(|i| i.id == id);
+    let mut bad: Vec<String> = Vec::new();
+    let mut mark = |id: &str| {
+        if !bad.iter().any(|b| b == id) {
+            bad.push(id.to_string());
+        }
+    };
+    for &i in &frozen {
+        let it = &old.items[i];
+        match new_idx(&it.id) {
+            Some(j) if new.items[j] == *it => {}
+            _ => mark(&it.id),
+        }
+    }
+    // Adjacency/order of consecutive frozen items.
+    for w in frozen.windows(2).map(|w| (w[0], w[1])).chain(
+        // wrap-around pair of a looping playlist
+        (old.loop_playlist && n_old > 0)
+            .then(|| (frozen.last().copied(), frozen.first().copied()))
+            .into_iter()
+            .filter_map(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) if a == n_old - 1 && b == 0 => Some((a, b)),
+                _ => None,
+            }),
+    ) {
+        let (a, b) = (&old.items[w.0].id, &old.items[w.1].id);
+        let adjacent_in_old = w.1 == w.0 + 1 || (old.loop_playlist && w.0 == n_old - 1 && w.1 == 0);
+        if !adjacent_in_old {
+            continue;
+        }
+        if let (Some(ja), Some(jb)) = (new_idx(a), new_idx(b)) {
+            let ok = jb == ja + 1 || (new.loop_playlist && n_new > 0 && ja == n_new - 1 && jb == 0);
+            if !ok {
+                mark(b);
+            }
+        }
+    }
+    bad
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::{Editability, FrozenReason, ItemEditability};
+    use crate::{PlaylistItem, TamsRef};
 
-    #[test]
-    fn apply_stub_rejects() {
-        let pl = Playlist {
+    fn item(id: &str) -> PlaylistItem {
+        PlaylistItem {
+            id: id.into(),
+            tams: TamsRef {
+                store: "http://x".into(),
+                flow_id: uuid::Uuid::from_u128(1),
+                timerange: "[0:0_30:0)".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn pl(ids: &[&str]) -> Playlist {
+        Playlist {
             id: "p".into(),
-            revision: 1,
+            revision: 3,
             name: None,
             loop_playlist: false,
-            items: vec![],
-        };
-        let view = HorizonView {
+            items: ids.iter().map(|i| item(i)).collect(),
+        }
+    }
+
+    /// `A` on air, `B` frozen, the rest editable.
+    fn view(p: &Playlist) -> HorizonView {
+        HorizonView {
             now_ns: 0,
-            frozen_until_ns: 0,
-            items: vec![],
+            frozen_until_ns: 35_000_000_000,
+            items: p
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, it)| ItemEditability {
+                    index,
+                    item_id: it.id.clone(),
+                    state: match index {
+                        0 => Editability::Frozen(FrozenReason::OnAir),
+                        1 => Editability::Frozen(FrozenReason::WithinHorizon),
+                        _ => Editability::Editable,
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn req(if_match: Option<u64>, take: bool, op: EditOp) -> EditRequest {
+        EditRequest { if_match, take, op }
+    }
+
+    fn replace(id: &str, with: &str) -> EditOp {
+        EditOp::ReplaceItem {
+            item_id: id.into(),
+            item: item(with),
+        }
+    }
+
+    fn ids(p: &Playlist) -> Vec<&str> {
+        p.items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn editable_item_replaced_and_revision_bumped() {
+        let p = pl(&["A", "B", "C"]);
+        let n = apply(&p, &req(Some(3), false, replace("C", "D")), &view(&p)).unwrap();
+        assert_eq!(ids(&n), ["A", "B", "D"]);
+        assert_eq!(n.revision, 4);
+        assert_eq!(p.revision, 3, "input untouched");
+    }
+
+    #[test]
+    fn revision_mismatch_and_unconditional() {
+        let p = pl(&["A", "B", "C"]);
+        assert_eq!(
+            apply(&p, &req(Some(2), false, replace("C", "D")), &view(&p)),
+            Err(EditRejection::RevisionMismatch { current: 3 })
+        );
+        assert!(apply(&p, &req(None, false, replace("C", "D")), &view(&p)).is_ok());
+    }
+
+    #[test]
+    fn frozen_items_cannot_change_without_take() {
+        let p = pl(&["A", "B", "C"]);
+        for op in [
+            replace("B", "D"),
+            replace("A", "D"),
+            EditOp::Remove {
+                item_ids: vec!["B".into()],
+            },
+            EditOp::Insert {
+                at: InsertPosition::After("A".into()),
+                items: vec![item("X")],
+            },
+        ] {
+            let r = apply(&p, &req(None, false, op.clone()), &view(&p));
+            assert!(
+                matches!(
+                    r,
+                    Err(EditRejection::TouchesFrozenItems {
+                        frozen_until_ns: 35_000_000_000,
+                        ..
+                    })
+                ),
+                "{op:?} -> {r:?}"
+            );
+            assert!(apply(&p, &req(None, true, op), &view(&p)).is_ok());
+        }
+        let Err(EditRejection::TouchesFrozenItems { item_ids, .. }) =
+            apply(&p, &req(None, false, replace("B", "D")), &view(&p))
+        else {
+            panic!()
         };
-        let req = EditRequest {
-            if_match: Some(1),
-            take: false,
-            op: EditOp::Append { items: vec![] },
-        };
-        assert_eq!(apply(&pl, &req, &view), Err(EditRejection::NotImplemented));
+        assert_eq!(item_ids, ["B"]);
+    }
+
+    #[test]
+    fn insert_directly_after_last_frozen_item_is_allowed() {
+        let p = pl(&["A", "B", "C"]);
+        let n = apply(
+            &p,
+            &req(
+                None,
+                false,
+                EditOp::Insert {
+                    at: InsertPosition::After("B".into()),
+                    items: vec![item("X")],
+                },
+            ),
+            &view(&p),
+        )
+        .unwrap();
+        assert_eq!(ids(&n), ["A", "B", "X", "C"]);
+    }
+
+    #[test]
+    fn unknown_ids_invalid_results_and_append() {
+        let p = pl(&["A", "B", "C"]);
+        assert_eq!(
+            apply(&p, &req(None, false, replace("Z", "D")), &view(&p)),
+            Err(EditRejection::UnknownItem {
+                item_id: "Z".into()
+            })
+        );
+        // duplicate id after the edit
+        assert!(matches!(
+            apply(&p, &req(None, false, replace("C", "A")), &view(&p)),
+            Err(EditRejection::Invalid { .. })
+        ));
+        // removing everything is invalid
+        assert!(matches!(
+            apply(
+                &p,
+                &req(
+                    None,
+                    true,
+                    EditOp::Remove {
+                        item_ids: vec!["A".into(), "B".into(), "C".into()]
+                    }
+                ),
+                &view(&p)
+            ),
+            Err(EditRejection::Invalid { .. })
+        ));
+        let n = apply(
+            &p,
+            &req(
+                None,
+                false,
+                EditOp::Append {
+                    items: vec![item("E")],
+                },
+            ),
+            &view(&p),
+        )
+        .unwrap();
+        assert_eq!(ids(&n), ["A", "B", "C", "E"]);
+    }
+
+    #[test]
+    fn replace_keeps_id_and_applies_loop_flag() {
+        let p = pl(&["A", "B", "C"]);
+        let mut np = pl(&["A", "B", "Q"]);
+        np.loop_playlist = true;
+        np.id = "other".into();
+        let n = apply(
+            &p,
+            &req(None, false, EditOp::Replace { playlist: np }),
+            &view(&p),
+        )
+        .unwrap();
+        assert_eq!((n.id.as_str(), n.revision, n.loop_playlist), ("p", 4, true));
+        assert_eq!(ids(&n), ["A", "B", "Q"]);
     }
 }

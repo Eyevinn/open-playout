@@ -75,9 +75,12 @@ max_idr_interval_s = 5.0
 # Policy of this server (ADR 0001 / program.rs: bframes=0, zerolatency): no B frames, no reordering,
 # closed GOP only (no non-IDR recovery-point random access), PTS == DTS.
 allow_b_frames = false
-# Encoder rate control (program.rs: bitrate=4000, pass=cbr, vbv-buf-capacity=1000 ms, nal-hrd=cbr).
+# Encoder rate control (program.rs: bitrate=4000, pass=cbr, vbv-buf-capacity = PLAYOUT_VBV_BUF_MS (default 140 ms), nal-hrd=cbr).
 expected_bitrate_kbps = 4000
-expected_cpb_kbit = 4000
+# CPB size follows the configured encoder buffer time: cpb = bitrate * vbv_ms / 1000 (140 ms at 4000 kbit/s = 560 kbit).
+# expected_cpb_kbit > 0 overrides the derived value (e.g. 4000 for a 1000 ms deployment). The check stays +-5 %.
+expected_vbv_ms = 140
+expected_cpb_kbit = 0
 bitrate_tolerance_pct = 10.0
 # H.264 Annex C CBR HRD: require nal_hrd_parameters + cbr_flag, buffer must neither under- nor overflow.
 require_hrd = true
@@ -132,3 +135,6 @@ require_idr_at_splice = true
 splice_pts_tolerance_frames = 0.5
 # SCTE 35: stream_type 0x86, section on its own PID, repeat/insert before the splice (no repetition limit).
 require_registration_descriptor = false
+# Heartbeat: expected splice_null interval in ms (server SCTE35_NULL_INTERVAL_MS); 0 = disabled, check reported N/A.
+null_interval_ms = 0
+null_interval_tolerance_ms = 100

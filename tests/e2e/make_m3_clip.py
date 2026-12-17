@@ -7,7 +7,7 @@ Same barcode as make_m2_clip.py (decoded by check_m2_output.decode_barcodes): to
 blocks 0..15 = frame counter (LSB first), 16..19 = clip id (1..15), block 20 = white marker. The counter is the
 frame's position in the clip (+ --first-frame), so every frame on air is identifiable (item identity, no
 repeat/skip) and a *live* flow made from one long clip has a strictly increasing counter. The audio is a sine at
---freq (-23 LUFS-ish), the per-item tone. A 16-bit counter wraps after 2621 s: longer clips are rejected.
+--freq (-23 LUFS-ish), the per-item tone calibrated to -23 LUFS. A 16-bit counter wraps after 2621 s: longer clips are rejected.
 `--fast` uses ultrafast + CRF for long (soak) clips; the default matches make_m2_clip (veryfast, 3 Mbit/s).
 """
 import argparse
@@ -15,6 +15,15 @@ import subprocess
 import sys
 
 BAR_W = 21 * 16
+
+
+def tone_volume(freq, target=-23.0):
+    """ffmpeg `volume` factor that makes a sine at `freq` measure `target` LUFS integrated (K-weighting makes it frequency dependent)."""
+    import re
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000", "-t", "8",
+                        "-af", "ebur128", "-f", "null", "-"], capture_output=True, text=True)
+    m = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+    return 10 ** ((target - float(m[-1])) / 20) if m else 0.86
 
 
 def make(out, clip_id, secs, freq, first_frame=0, fast=False, size="1280x720"):
@@ -34,7 +43,7 @@ def make(out, clip_id, secs, freq, first_frame=0, fast=False, size="1280x720"):
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                     "-f", "lavfi", "-i", f"testsrc2=s={size}:r=25",
                     "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000",
-                    "-t", str(secs), "-vf", ",".join(vf), "-af", "volume=0.0771", "-ac", "2",
+                    "-t", str(secs), "-vf", ",".join(vf), "-af", f"volume={tone_volume(freq):.4f}", "-ac", "2",
                     "-c:v", "libx264", *enc, "-profile:v", "main", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0",
                     "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", out], check=True)
 

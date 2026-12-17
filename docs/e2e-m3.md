@@ -34,3 +34,16 @@ Everything else needs the control API (M3a) / live (M3b) / SCTE-35 (M3c) and is 
 - `/events` is a JSON array (or `{"events":[..]}`); event kinds are matched by normalised text (`CutTo`+`HardTime`, `FillStarted`, `LiveStarved`+`behind_ns`, `take_timeout`, `CueCancel`, `CueMissed`, `late`).
 - Capture start = timeline 0 (checks anchor on the first item's first frame, so a lead-in does not matter).
 - Server exits 0 after the last item (as in M2).
+
+## S14 replay hook (`PLAYOUT_REPLAY_BIN`) design note
+After the soak the harness saves `/events` as `events.json` and, when `PLAYOUT_REPLAY_BIN` is set, runs
+`$PLAYOUT_REPLAY_BIN replay <dir>/events.json`. Contract: the command rebuilds a fresh `Scheduler` from the recorded
+`(config, playlist, [(now_ns, Event)])` log, re-feeds it, and exits 0 iff the decisions are identical to the recorded ones
+(non-zero + a diff on stderr otherwise). The server therefore has to expose the input log (config, start playlist, every
+`now_ns`+Event), not only the decision-level `/events`; suggested: `GET /events?since=0&log=input` or a `PLAYOUT_EVENT_LOG=<file>`
+NDJSON dump, plus a `replay` subcommand (or a core test binary). Until then the check reports SKIPPED.
+
+## Harness notes from the first real runs
+- Hard-timed scenarios anchor on A's actual start (`item_started.at_ns`, ~0.5 s after timeline 0): fill length = 10 s - that offset.
+- Cold takes return `expected_at_ns: null`; the harness uses the later `item_started` event (C4 detail 2).
+- QG `scte35.cancel` / `scte35.null_interval` (config `null_interval_ms`) now exist in `tests/quality/qg/scte35.py`.

@@ -34,8 +34,9 @@
 //! decides *when* `Resolve` is requested; short items simply cause several slots to be requested
 //! at once.
 
+use crate::control::EffectKind;
 use crate::edit::{EditRejection, EditRequest, FrozenHorizon};
-use crate::grid::FrameRate;
+use crate::grid::{frame_start_ns, nearest_frame, quantize_to_frame_ns, FrameRate};
 use crate::scte35::{CueDecision, SpliceKind};
 use crate::{OverrunPolicy, Playlist, PlaylistError, ResolvedWindow, WindowRequest};
 use serde::Serialize;
@@ -96,6 +97,9 @@ pub struct SchedulerConfig {
     pub take_timeout_ns: i64,
     /// SCTE-35 injection; `None` (default) disables cue derivation.
     pub scte35: Option<Scte35Config>,
+    /// Unix time in ns of timeline 0 (set once at start). Needed to place hard-timed items
+    /// (`start_time`); `None` = `start_time` is ignored.
+    pub timeline_origin_unix_ns: Option<i64>,
 }
 
 impl Default for SchedulerConfig {
@@ -113,6 +117,7 @@ impl Default for SchedulerConfig {
             live_resync_ns: 4_000_000_000,
             take_timeout_ns: 3_000_000_000,
             scte35: None,
+            timeline_origin_unix_ns: None,
         }
     }
 }
@@ -411,6 +416,13 @@ pub enum Decision {
         revision: u64,
         /// Items starting before this time are frozen.
         frozen_until_ns: i64,
+        /// What happened on air.
+        effect: EffectKind,
+        /// Item going on air (take/cut/take-edit).
+        item_id: Option<String>,
+        /// Frame-aligned timeline time of the cut, when already known (`None` for a cold take:
+        /// the actual start is reported by `ItemStarted`).
+        expected_at_ns: Option<i64>,
     },
     /// An edit/take/cut was rejected; nothing changed.
     EditRejected {
@@ -565,13 +577,28 @@ enum CurKind {
     Fill,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Current {
     seq: u64,
-    index: usize,
+    /// Playlist index at the time the slot began; refreshed after edits (`None` if the item was removed).
+    index: Option<usize>,
+    /// Item id; kept so decisions about a slot name it even after an edit removed it.
+    item_id: String,
     start: i64,
     end: i64,
     kind: CurKind,
+    /// Gap fill (hard-time underrun or take wait): covers time *before* slot `seq` starts and
+    /// does not consume the slot.
+    gap: bool,
+}
+
+/// A take waiting for its target slot to become ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingTake {
+    seq: u64,
+    requested_at: i64,
+    reason: CutReason,
+    timed_out: bool,
 }
 
 /// The scheduler. See the [module docs](self).
@@ -581,17 +608,23 @@ pub struct Scheduler {
     durations: Vec<i64>,
     cfg: SchedulerConfig,
     phase: Phase,
-    base_index: usize,
+    /// `index_of(seq) = base_index + seq` (mod n when looping). Rebased after edits.
+    base_index: i64,
     /// Sequence number of the next slot to begin.
     next_seq: u64,
     current: Option<Current>,
     /// Requested slots that have not begun yet.
     slots: BTreeMap<u64, SlotState>,
+    /// Item id each requested slot was requested for (to detect stale requests after edits).
+    slot_item: BTreeMap<u64, String>,
+    pending_take: Option<PendingTake>,
     warm: bool,
     last_now: i64,
     zero_run: usize,
     loop_announced: Option<u64>,
 }
+
+const OPEN_END: i64 = i64::MAX;
 
 impl Scheduler {
     /// Create a scheduler for a playlist (validated here).
@@ -607,6 +640,8 @@ impl Scheduler {
             next_seq: 0,
             current: None,
             slots: BTreeMap::new(),
+            slot_item: BTreeMap::new(),
+            pending_take: None,
             warm: false,
             last_now: i64::MIN,
             zero_run: 0,
@@ -614,9 +649,14 @@ impl Scheduler {
         })
     }
 
-    /// The playlist being played.
+    /// The playlist being played (including its current `revision`).
     pub fn playlist(&self) -> &Playlist {
         &self.playlist
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.cfg
     }
 
     /// Current coarse phase.
@@ -624,10 +664,11 @@ impl Scheduler {
         self.phase
     }
 
-    /// The slot currently on air (item or fill) with its start/end, if any.
+    /// The slot currently on air (item or fill) with its start/end, if any. An open-ended fill
+    /// (waiting for a take) reports `end_ns = i64::MAX`.
     pub fn current(&self) -> Option<PlannedSlot> {
-        self.current.map(|c| PlannedSlot {
-            slot: self.slot_ref(c.seq, c.index),
+        self.current.as_ref().map(|c| PlannedSlot {
+            slot: self.cur_slot(c),
             kind: match c.kind {
                 CurKind::Item => PlannedKind::Item,
                 CurKind::Fill => PlannedKind::Fill,
@@ -641,13 +682,19 @@ impl Scheduler {
     /// Lets a driver sleep exactly until then instead of polling. Resolve requests may be due
     /// earlier; see [`next_resolve_due_ns`](Self::next_resolve_due_ns).
     pub fn next_transition_ns(&self) -> Option<i64> {
-        self.current.map(|c| c.end)
+        self.current
+            .as_ref()
+            .map(|c| c.end)
+            .filter(|&e| e != OPEN_END)
     }
 
     /// The time at which the next not-yet-requested slot should be requested, if any.
     pub fn next_resolve_due_ns(&self) -> Option<i64> {
-        let cur = self.current?;
+        let cur = self.current.as_ref()?;
         let mut start = cur.end;
+        if start == OPEN_END {
+            return None;
+        }
         for k in 0..self.cfg.max_lookahead {
             let seq = self.next_seq + k as u64;
             self.index_of(seq)?;
@@ -659,7 +706,32 @@ impl Scheduler {
         None
     }
 
+    /// Time at which a waiting take gives up and falls back to black fill.
+    fn next_take_deadline_ns(&self) -> Option<i64> {
+        self.pending_take
+            .filter(|t| !t.timed_out)
+            .map(|t| t.requested_at.saturating_add(self.cfg.take_timeout_ns))
+    }
+
+    /// Earliest clock time at which the caller must call [`handle`](Self::handle) again (with
+    /// `Event::Tick`) even if no command or resolution arrives: the minimum of the next
+    /// transition (slot end, hard-time cut, gap end), the next resolve request and a pending
+    /// take timeout. `None` = sleep until an event arrives.
+    pub fn next_wake_ns(&self) -> Option<i64> {
+        [
+            self.next_transition_ns(),
+            self.next_resolve_due_ns(),
+            self.next_take_deadline_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Feed one event at clock time `now_ns`; returns the resulting decisions in order.
+    ///
+    /// Deterministic: the same `(now_ns, Event)` sequence from the same start state always yields
+    /// the same decisions (see [`replay`]).
     pub fn handle(&mut self, now_ns: i64, event: Event) -> Vec<Decision> {
         let now = now_ns.max(self.last_now);
         self.last_now = now;
@@ -667,15 +739,19 @@ impl Scheduler {
         match event {
             Event::Start { index } => {
                 if self.phase == Phase::Idle {
-                    self.base_index = index.min(self.playlist.items.len() - 1);
+                    self.base_index = index.min(self.playlist.items.len() - 1) as i64;
                     self.phase = Phase::WaitingFirst;
                     self.advance(now, &mut out);
                     self.pump_resolve(now, &mut out);
+                    self.enforce_hard_time(now, &mut out);
                 }
             }
             Event::Tick => {
                 self.catch_up(now, true, &mut out);
+                self.check_take(now, &mut out);
+                self.catch_up(now, true, &mut out);
                 self.pump_resolve(now, &mut out);
+                self.enforce_hard_time(now, &mut out);
             }
             Event::Resolved { seq, outcome } => {
                 // A resolution arriving exactly at a boundary still counts for that boundary.
@@ -691,46 +767,45 @@ impl Scheduler {
                     if self.phase == Phase::WaitingFirst && seq == self.next_seq {
                         self.advance(now, &mut out);
                     }
+                    self.on_resolved_for_take(seq, now, &mut out);
                 }
                 self.catch_up(now, true, &mut out);
+                self.check_take(now, &mut out);
                 self.pump_resolve(now, &mut out);
+                self.enforce_hard_time(now, &mut out);
             }
             Event::Stop => {
                 if matches!(self.phase, Phase::WaitingFirst | Phase::Running) {
                     self.phase = Phase::Stopped;
                     self.current = None;
                     self.slots.clear();
+                    self.pending_take = None;
                     out.push(Decision::Stopped { at_ns: now });
                 }
             }
-            // M3 stubs: edits are rejected until the scheduler slice lands; feedback is ignored.
-            Event::Edit { request_id, .. }
-            | Event::Take { request_id, .. }
-            | Event::Cut { request_id, .. } => out.push(Decision::EditRejected {
+            Event::Edit {
                 request_id,
-                rejection: EditRejection::NotImplemented,
-            }),
+                request,
+            } => self.on_edit(now, request_id, request, &mut out),
+            Event::Take {
+                request_id,
+                item_id,
+                if_match,
+            } => self.on_take(now, request_id, &item_id, if_match, &mut out),
+            Event::Cut {
+                request_id,
+                if_match,
+            } => self.on_cut(now, request_id, if_match, &mut out),
             Event::WindowResolved { .. } | Event::OnAir { .. } => {}
         }
         out
-    }
-
-    /// Earliest clock time at which the caller must call [`handle`](Self::handle) again (with
-    /// `Event::Tick`) even if no command or resolution arrives: the minimum of the next
-    /// transition and the next resolve request. M3 adds next window, cue and hard-time deadlines.
-    /// `None` = sleep until an event arrives.
-    pub fn next_wake_ns(&self) -> Option<i64> {
-        match (self.next_transition_ns(), self.next_resolve_due_ns()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
     }
 
     /// Expected timeline from the current slot (inclusive) for up to `max_items` entries,
     /// based on known durations (nominal until resolved). Empty unless running.
     pub fn timeline(&self, max_items: usize) -> Vec<PlannedSlot> {
         let mut v = Vec::new();
-        let Some(cur) = self.current else {
+        let Some(cur) = self.current.as_ref() else {
             return v;
         };
         if max_items == 0 {
@@ -739,16 +814,16 @@ impl Scheduler {
         v.push(self.current().expect("current is some"));
         let mut start = cur.end;
         let mut seq = self.next_seq;
-        while v.len() < max_items {
+        while v.len() < max_items && start != OPEN_END {
             let Some(idx) = self.index_of(seq) else { break };
             let (kind, d) = self.planned(seq, idx);
             v.push(PlannedSlot {
                 slot: self.slot_ref(seq, idx),
                 kind,
                 start_ns: start,
-                end_ns: start + d,
+                end_ns: start.saturating_add(d),
             });
-            start += d;
+            start = start.saturating_add(d);
             seq += 1;
             if v.len() > self.playlist.items.len() * 4 + max_items {
                 break;
@@ -763,7 +838,8 @@ impl Scheduler {
     pub fn editability(&self, now_ns: i64) -> HorizonView {
         let n = self.playlist.items.len();
         let mut st = vec![Editability::Editable; n];
-        let mut frozen_until = now_ns.saturating_add(self.cfg.horizon.duration_ns);
+        let horizon_end = now_ns.saturating_add(self.cfg.horizon.duration_ns);
+        let mut frozen_until = horizon_end;
         match self.phase {
             Phase::Idle | Phase::Stopped => {}
             Phase::Finished => st.iter_mut().for_each(|s| *s = Editability::Played),
@@ -773,13 +849,19 @@ impl Scheduler {
                 }
             }
             Phase::Running => {
-                let cur = self.current.expect("running has current");
+                let cur = self.current.as_ref().expect("running has current");
+                let cur_idx = self.playlist.items.iter().position(|i| i.id == cur.item_id);
                 if !self.playlist.loop_playlist {
-                    for s in st.iter_mut().take(cur.index).skip(self.base_index) {
-                        *s = Editability::Played;
+                    if let Some(ci) = cur_idx {
+                        let base = self.base_index.max(0) as usize;
+                        for s in st.iter_mut().take(ci).skip(base) {
+                            *s = Editability::Played;
+                        }
                     }
                 }
-                st[cur.index] = Editability::Frozen(FrozenReason::OnAir);
+                if let Some(ci) = cur_idx {
+                    st[ci] = Editability::Frozen(FrozenReason::OnAir);
+                }
                 for &seq in self.slots.keys() {
                     if let Some(i) = self.index_of(seq) {
                         if !matches!(st[i], Editability::Frozen(_)) {
@@ -788,26 +870,27 @@ impl Scheduler {
                     }
                 }
                 let mut start = cur.end;
-                frozen_until = frozen_until.max(cur.end);
+                if start != OPEN_END {
+                    frozen_until = frozen_until.max(start);
+                } else {
+                    start = now_ns;
+                }
+                let last_req = self.slots.keys().next_back().copied();
                 for k in 0..=n as u64 {
                     let seq = self.next_seq + k;
                     let Some(i) = self.index_of(seq) else { break };
-                    if let Some(&last) = self.slots.keys().next_back() {
-                        if seq <= last {
-                            if let Some(d) = self.dur(seq) {
-                                start += d;
-                            }
-                            frozen_until = frozen_until.max(start);
-                            continue;
-                        }
+                    if last_req.is_some_and(|last| seq <= last) {
+                        start = start.saturating_add(self.dur(seq).unwrap_or(0));
+                        frozen_until = frozen_until.max(start);
+                        continue;
                     }
-                    if start >= now_ns.saturating_add(self.cfg.horizon.duration_ns) {
+                    if start >= horizon_end {
                         break;
                     }
                     if !matches!(st[i], Editability::Frozen(_)) {
                         st[i] = Editability::Frozen(FrozenReason::WithinHorizon);
                     }
-                    start += self.dur(seq).unwrap_or(0);
+                    start = start.saturating_add(self.dur(seq).unwrap_or(0));
                 }
             }
         }
@@ -826,14 +909,500 @@ impl Scheduler {
         }
     }
 
+    // ---- edits, take and cut ---------------------------------------------------------
+
+    fn reject(&self, request_id: u64, rejection: EditRejection, out: &mut Vec<Decision>) {
+        out.push(Decision::EditRejected {
+            request_id,
+            rejection,
+        });
+    }
+
+    fn invalid(message: &str) -> EditRejection {
+        EditRejection::Invalid {
+            message: message.to_string(),
+        }
+    }
+
+    fn applied(
+        &self,
+        now: i64,
+        request_id: u64,
+        effect: EffectKind,
+        item_id: Option<String>,
+        expected_at_ns: Option<i64>,
+        out: &mut Vec<Decision>,
+    ) {
+        out.push(Decision::EditApplied {
+            request_id,
+            revision: self.playlist.revision,
+            frozen_until_ns: self.editability(now).frozen_until_ns,
+            effect,
+            item_id,
+            expected_at_ns,
+        });
+    }
+
+    fn check_revision(&self, if_match: Option<u64>) -> Result<(), EditRejection> {
+        match if_match {
+            Some(m) if m != self.playlist.revision => Err(EditRejection::RevisionMismatch {
+                current: self.playlist.revision,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn on_edit(&mut self, now: i64, request_id: u64, req: EditRequest, out: &mut Vec<Decision>) {
+        self.catch_up(now, true, out);
+        if matches!(self.phase, Phase::Finished | Phase::Stopped) {
+            return self.reject(request_id, Self::invalid("playlist is not running"), out);
+        }
+        let view = self.editability(now);
+        let new = match crate::edit::apply(&self.playlist, &req, &view) {
+            Ok(p) => p,
+            Err(r) => return self.reject(request_id, r, out),
+        };
+        // Frozen items in play order (on-air first), from the OLD playlist, for take-edits.
+        let frozen_order: Vec<(u64, String)> = if req.take && self.phase == Phase::Running {
+            let mut v = Vec::new();
+            if let Some(c) = &self.current {
+                v.push((c.seq, c.item_id.clone()));
+            }
+            for seq in self.next_seq..self.next_seq + self.playlist.items.len() as u64 {
+                let Some(i) = self.index_of(seq) else { break };
+                let id = &self.playlist.items[i].id;
+                if view.is_frozen(id) {
+                    v.push((seq, id.clone()));
+                } else {
+                    break;
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let touched = crate::edit::touched_frozen(&self.playlist, &new, &view);
+        let old = std::mem::replace(&mut self.playlist, new);
+        self.durations = self
+            .playlist
+            .item_durations_ns()
+            .unwrap_or_else(|_| vec![0; self.playlist.items.len()]);
+
+        let first_changed = frozen_order
+            .iter()
+            .position(|(_, id)| touched.contains(id))
+            .map(|k| (k, frozen_order[k].0));
+        match (first_changed, self.phase) {
+            (Some((k, fseq)), Phase::Running) => {
+                self.edit_take(now, request_id, &old, &frozen_order, k, fseq, out)
+            }
+            _ => {
+                self.rebase(out);
+                self.applied(now, request_id, EffectKind::None, None, None, out);
+            }
+        }
+        self.pump_resolve(now, out);
+        self.enforce_hard_time(now, out);
+    }
+
+    /// Re-anchor `seq -> index` after an edit that left the frozen prefix intact, and cancel
+    /// requested slots whose item changed.
+    fn rebase(&mut self, out: &mut Vec<Decision>) {
+        let n = self.playlist.items.len();
+        let find = |pl: &Playlist, id: &str| pl.items.iter().position(|i| i.id == id);
+        let anchor = if let Some(c) = &self.current {
+            find(&self.playlist, &c.item_id).map(|ci| (ci, c.seq))
+        } else if let Some(id) = self.slot_item.get(&self.next_seq) {
+            find(&self.playlist, id).map(|ci| (ci, self.next_seq))
+        } else {
+            None
+        };
+        match anchor {
+            Some((ci, seq)) => self.base_index = ci as i64 - seq as i64,
+            None => self.base_index = self.base_index.clamp(0, n as i64 - 1),
+        }
+        if let Some(c) = self.current.as_mut() {
+            c.index = self.playlist.items.iter().position(|i| i.id == c.item_id);
+        }
+        let stale: Vec<u64> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|seq| {
+                let now_id = self.index_of(*seq).map(|i| &self.playlist.items[i].id);
+                now_id != self.slot_item.get(seq)
+            })
+            .collect();
+        for seq in stale {
+            self.slots.remove(&seq);
+            self.slot_item.remove(&seq);
+            out.push(Decision::CancelResolve { seq });
+            if self.pending_take.is_some_and(|t| t.seq == seq) {
+                self.pending_take = None;
+            }
+        }
+    }
+
+    /// Edit with `take`: apply (already swapped in) and cut to the first changed frozen item.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_take(
+        &mut self,
+        now: i64,
+        request_id: u64,
+        old: &Playlist,
+        frozen_order: &[(u64, String)],
+        k: usize,
+        fseq: u64,
+        out: &mut Vec<Decision>,
+    ) {
+        let cur = self.current.clone().expect("running has current");
+        let n = self.playlist.items.len();
+        let find = |id: &str| self.playlist.items.iter().position(|i| i.id == id);
+        // Target position in the new playlist.
+        let (pos, anchor): (usize, Option<(usize, u64)>) = if k > 0 {
+            let (pseq, pid) = &frozen_order[k - 1];
+            match find(pid) {
+                Some(pj) => (pj + 1, Some((pj, *pseq))),
+                None => (0, None),
+            }
+        } else {
+            let old_ci = old
+                .items
+                .iter()
+                .position(|i| i.id == cur.item_id)
+                .unwrap_or(0);
+            let survivors = old.items[..old_ci]
+                .iter()
+                .filter(|i| find(&i.id).is_some())
+                .count();
+            (survivors, None)
+        };
+        let _ = fseq;
+        let loopy = self.playlist.loop_playlist;
+        let pos = if loopy && n > 0 { pos % n } else { pos };
+        // Anchor the seq mapping: previous item if it survived, else just after the on-air slot.
+        let target_seq = match anchor {
+            Some((pj, pseq)) => {
+                self.base_index = pj as i64 - pseq as i64;
+                pseq + 1
+            }
+            None => {
+                let t = cur.seq + 1;
+                self.base_index = pos as i64 - t as i64;
+                t
+            }
+        };
+        if let Some(c) = self.current.as_mut() {
+            c.index = None;
+        }
+        // Drop requests that no longer match their item (before/after the target).
+        let stale: Vec<u64> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|seq| {
+                let now_id = self.index_of(*seq).map(|i| &self.playlist.items[i].id);
+                *seq != target_seq || now_id != self.slot_item.get(seq)
+            })
+            .collect();
+        for seq in stale {
+            self.slots.remove(&seq);
+            self.slot_item.remove(&seq);
+            out.push(Decision::CancelResolve { seq });
+        }
+        self.pending_take = None;
+        self.next_seq = target_seq;
+        if self.index_of(target_seq).is_none() {
+            // Nothing follows (non-looping, on-air item removed): end the on-air slot now.
+            let at = self.ceil_frame(now);
+            self.cut_current(at, CutReason::EditTake, out);
+            self.applied(now, request_id, EffectKind::Cut, None, Some(at), out);
+            return;
+        }
+        let item_id = self.item_id_of(target_seq);
+        let expected = self.begin_take(now, target_seq, CutReason::EditTake, false, out);
+        self.applied(now, request_id, EffectKind::Took, item_id, expected, out);
+    }
+
+    fn item_id_of(&self, seq: u64) -> Option<String> {
+        self.index_of(seq)
+            .map(|i| self.playlist.items[i].id.clone())
+    }
+
+    fn on_take(
+        &mut self,
+        now: i64,
+        request_id: u64,
+        item_id: &str,
+        if_match: Option<u64>,
+        out: &mut Vec<Decision>,
+    ) {
+        self.catch_up(now, true, out);
+        if let Err(r) = self.check_revision(if_match) {
+            return self.reject(request_id, r, out);
+        }
+        if !self.playlist.items.iter().any(|i| i.id == item_id) {
+            return self.reject(
+                request_id,
+                EditRejection::UnknownItem {
+                    item_id: item_id.to_string(),
+                },
+                out,
+            );
+        }
+        if self.phase != Phase::Running {
+            return self.reject(request_id, Self::invalid("playlist is not running"), out);
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.item_id == item_id && !c.gap)
+        {
+            return self.reject(request_id, Self::invalid("item is already on air"), out);
+        }
+        let n = self.playlist.items.len() as u64;
+        let target = (self.next_seq..self.next_seq + n)
+            .find(|&s| self.item_id_of(s).as_deref() == Some(item_id));
+        let Some(target) = target else {
+            return self.reject(
+                request_id,
+                Self::invalid("item has already played and cannot be taken"),
+                out,
+            );
+        };
+        let expected = self.begin_take(now, target, CutReason::Take, true, out);
+        self.applied(
+            now,
+            request_id,
+            EffectKind::Took,
+            Some(item_id.to_string()),
+            expected,
+            out,
+        );
+        self.pump_resolve(now, out);
+        self.enforce_hard_time(now, out);
+    }
+
+    fn on_cut(
+        &mut self,
+        now: i64,
+        request_id: u64,
+        if_match: Option<u64>,
+        out: &mut Vec<Decision>,
+    ) {
+        self.catch_up(now, true, out);
+        if let Err(r) = self.check_revision(if_match) {
+            return self.reject(request_id, r, out);
+        }
+        if self.phase != Phase::Running {
+            return self.reject(request_id, Self::invalid("playlist is not running"), out);
+        }
+        let target = self.next_seq;
+        let Some(item_id) = self.item_id_of(target) else {
+            return self.reject(
+                request_id,
+                Self::invalid("there is no next item to cut to"),
+                out,
+            );
+        };
+        let expected = self.begin_take(now, target, CutReason::Cut, false, out);
+        self.applied(
+            now,
+            request_id,
+            EffectKind::Cut,
+            Some(item_id),
+            expected,
+            out,
+        );
+        self.pump_resolve(now, out);
+        self.enforce_hard_time(now, out);
+    }
+
+    /// Start a take of `target` (a seq >= `next_seq`): slots in between are dropped, the target is
+    /// requested if needed, and if it is ready the on-air slot is cut at the next frame boundary.
+    /// Returns that boundary when known.
+    fn begin_take(
+        &mut self,
+        now: i64,
+        target: u64,
+        reason: CutReason,
+        skip_between: bool,
+        out: &mut Vec<Decision>,
+    ) -> Option<i64> {
+        for seq in self.next_seq..target {
+            if skip_between {
+                if let Some(idx) = self.index_of(seq) {
+                    out.push(Decision::ItemSkipped {
+                        slot: self.slot_ref(seq, idx),
+                        at_ns: now,
+                        reason: SkipReason::Taken,
+                    });
+                }
+            }
+            if self.slots.remove(&seq).is_some() {
+                self.slot_item.remove(&seq);
+                out.push(Decision::CancelResolve { seq });
+            }
+        }
+        self.next_seq = target;
+        // A failed or empty earlier result is retried for an explicit take.
+        if matches!(self.slots.get(&target), Some(SlotState::Failed(_)))
+            || matches!(self.slots.get(&target), Some(SlotState::Ready(d)) if *d <= 0)
+        {
+            self.slots.remove(&target);
+        }
+        if !self.slots.contains_key(&target) {
+            let idx = self.index_of(target).expect("target is in the playlist");
+            self.slots.insert(target, SlotState::Resolving);
+            self.slot_item
+                .insert(target, self.playlist.items[idx].id.clone());
+            out.push(Decision::Resolve {
+                slot: self.slot_ref(target, idx),
+                needed_by_ns: now,
+            });
+        }
+        if matches!(self.slots.get(&target), Some(SlotState::Ready(d)) if *d > 0) {
+            Some(self.cut_current(self.ceil_frame(now), reason, out))
+        } else {
+            self.pending_take = Some(PendingTake {
+                seq: target,
+                requested_at: now,
+                reason,
+                timed_out: false,
+            });
+            None
+        }
+    }
+
+    /// End the current slot at `at` (if it would end later). Returns `at`.
+    fn cut_current(&mut self, at: i64, reason: CutReason, out: &mut Vec<Decision>) -> i64 {
+        if let Some(c) = &self.current {
+            if c.end > at {
+                let slot = self.cur_slot(c);
+                let at = at.max(c.start);
+                self.current.as_mut().expect("checked").end = at;
+                out.push(Decision::CutTo {
+                    slot,
+                    at_ns: at,
+                    reason,
+                });
+                return at;
+            }
+        }
+        at
+    }
+
+    /// A requested slot finished resolving: if a take waits for it, complete or abort the take.
+    fn on_resolved_for_take(&mut self, seq: u64, now: i64, out: &mut Vec<Decision>) {
+        let Some(t) = self.pending_take.filter(|t| t.seq == seq) else {
+            return;
+        };
+        match self.slots.get(&seq) {
+            Some(SlotState::Ready(d)) if *d > 0 => {
+                self.pending_take = None;
+                let at = self.ceil_frame(now);
+                if let Some(c) = &self.current {
+                    if c.gap && c.end == OPEN_END {
+                        // Waiting in take fill: end it at the boundary; the slot starts there.
+                        self.current.as_mut().expect("checked").end = at;
+                        return;
+                    }
+                }
+                self.cut_current(at, t.reason, out);
+            }
+            _ => {
+                // Failed or zero length: abort the take; normal skip/fill handling applies.
+                self.pending_take = None;
+                if let Some(c) = self.current.as_mut() {
+                    if c.gap && c.end == OPEN_END {
+                        c.end = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give up waiting for a take after `take_timeout`: black fill until the target is ready.
+    fn check_take(&mut self, now: i64, out: &mut Vec<Decision>) {
+        let Some(t) = self.pending_take else { return };
+        if t.timed_out || now < t.requested_at.saturating_add(self.cfg.take_timeout_ns) {
+            return;
+        }
+        if let Some(p) = self.pending_take.as_mut() {
+            p.timed_out = true;
+        }
+        if let Some(idx) = self.index_of(t.seq) {
+            out.push(Decision::TakeTimedOut {
+                slot: self.slot_ref(t.seq, idx),
+                at_ns: now,
+            });
+        }
+        let at = self.ceil_frame(now);
+        self.cut_current(at, t.reason, out);
+    }
+
+    // ---- time helpers ----------------------------------------------------------------
+
+    fn ceil_frame(&self, ns: i64) -> i64 {
+        let k = nearest_frame(ns, self.cfg.frame_rate);
+        let t = frame_start_ns(k, self.cfg.frame_rate);
+        if t >= ns {
+            t
+        } else {
+            frame_start_ns(k + 1, self.cfg.frame_rate)
+        }
+    }
+
+    /// Hard start of item `idx` on the timeline (frame aligned), if it has `start_time` and the
+    /// timeline origin is known.
+    fn hard_time(&self, idx: usize) -> Option<i64> {
+        let origin = self.cfg.timeline_origin_unix_ns?;
+        let st = self.playlist.items[idx].start_time.as_ref()?;
+        let unix = crate::rfc3339::parse_unix_ns(st)?;
+        Some(quantize_to_frame_ns(
+            unix.checked_sub(origin)?,
+            self.cfg.frame_rate,
+        ))
+    }
+
+    fn policy(&self, idx: usize) -> crate::OverrunPolicy {
+        self.playlist.items[idx]
+            .on_overrun
+            .unwrap_or(self.cfg.hard_time)
+    }
+
+    /// If the next slot is hard-timed and the on-air item would run past its hard time, cut the
+    /// on-air item at the hard time (policy `cut`).
+    fn enforce_hard_time(&mut self, now: i64, out: &mut Vec<Decision>) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        let Some(cur) = &self.current else { return };
+        if cur.kind != CurKind::Item {
+            return;
+        }
+        let Some(idx) = self.index_of(self.next_seq) else {
+            return;
+        };
+        let Some(h) = self.hard_time(idx) else { return };
+        if cur.end <= h || self.policy(idx) != crate::OverrunPolicy::Cut {
+            return;
+        }
+        let at = h.max(self.ceil_frame(now)).max(cur.start);
+        self.cut_current(at, CutReason::HardTime, out);
+    }
+
     // ---- internals -------------------------------------------------------------------
 
     fn index_of(&self, seq: u64) -> Option<usize> {
-        let n = self.playlist.items.len() as u64;
-        let abs = self.base_index as u64 + seq;
+        let n = self.playlist.items.len() as i64;
+        if n == 0 {
+            return None;
+        }
+        let abs = self.base_index.checked_add(seq as i64)?;
         if self.playlist.loop_playlist {
-            Some((abs % n) as usize)
-        } else if abs < n {
+            Some(abs.rem_euclid(n) as usize)
+        } else if (0..n).contains(&abs) {
             Some(abs as usize)
         } else {
             None
@@ -845,6 +1414,14 @@ impl Scheduler {
             seq,
             index,
             item_id: self.playlist.items[index].id.clone(),
+        }
+    }
+
+    fn cur_slot(&self, c: &Current) -> SlotRef {
+        SlotRef {
+            seq: c.seq,
+            index: c.index.unwrap_or(0),
+            item_id: c.item_id.clone(),
         }
     }
 
@@ -881,7 +1458,7 @@ impl Scheduler {
     /// Process slot transitions up to `now` (`inclusive`: a slot ending exactly at `now` ends).
     fn catch_up(&mut self, now: i64, inclusive: bool, out: &mut Vec<Decision>) {
         while self.phase == Phase::Running {
-            let cur = self.current.expect("running has current");
+            let cur = self.current.clone().expect("running has current");
             let due = if inclusive {
                 cur.end <= now
             } else {
@@ -890,7 +1467,7 @@ impl Scheduler {
             if !due {
                 break;
             }
-            let slot = self.slot_ref(cur.seq, cur.index);
+            let slot = self.cur_slot(&cur);
             out.push(match cur.kind {
                 CurKind::Item => Decision::ItemEnded {
                     slot,
@@ -908,14 +1485,19 @@ impl Scheduler {
 
     /// Request resolution of upcoming slots whose pre-roll window has opened.
     fn pump_resolve(&mut self, now: i64, out: &mut Vec<Decision>) {
-        let Some(cur) = self.current else { return };
+        let Some(cur) = &self.current else { return };
         let mut start = cur.end;
+        if start == OPEN_END {
+            return;
+        }
         for k in 0..self.cfg.max_lookahead {
             let seq = self.next_seq + k as u64;
             let Some(idx) = self.index_of(seq) else { break };
             if !self.slots.contains_key(&seq) {
                 if start.saturating_sub(self.cfg.preroll_lead_ns) <= now {
                     self.slots.insert(seq, SlotState::Resolving);
+                    self.slot_item
+                        .insert(seq, self.playlist.items[idx].id.clone());
                     out.push(Decision::Resolve {
                         slot: self.slot_ref(seq, idx),
                         needed_by_ns: start,
@@ -924,8 +1506,31 @@ impl Scheduler {
                     break;
                 }
             }
-            start += self.dur(seq).unwrap_or(0);
+            start = start.saturating_add(self.dur(seq).unwrap_or(0));
         }
+    }
+
+    fn set_current(
+        &mut self,
+        seq: u64,
+        idx: usize,
+        start: i64,
+        end: i64,
+        kind: CurKind,
+        gap: bool,
+    ) {
+        self.current = Some(Current {
+            seq,
+            index: Some(idx),
+            item_id: self.playlist.items[idx].id.clone(),
+            start,
+            end,
+            kind,
+            gap,
+        });
+        self.warm = true;
+        self.zero_run = 0;
+        self.phase = Phase::Running;
     }
 
     /// Begin the next slot at timeline time `at`, skipping/filling as needed.
@@ -937,13 +1542,13 @@ impl Scheduler {
                 return;
             };
             if self.playlist.loop_playlist {
-                let abs = self.base_index as u64 + seq;
-                let n = self.playlist.items.len() as u64;
-                if abs > 0 && abs % n == 0 && self.loop_announced != Some(seq) {
+                let abs = self.base_index + seq as i64;
+                let n = self.playlist.items.len() as i64;
+                if abs > 0 && abs.rem_euclid(n) == 0 && self.loop_announced != Some(seq) {
                     self.loop_announced = Some(seq);
                     out.push(Decision::Looped {
                         at_ns: at,
-                        iteration: abs / n,
+                        iteration: (abs / n) as u64,
                     });
                 }
             }
@@ -952,6 +1557,8 @@ impl Scheduler {
                 Some(s) => s.clone(),
                 None => {
                     self.slots.insert(seq, SlotState::Resolving);
+                    self.slot_item
+                        .insert(seq, self.playlist.items[idx].id.clone());
                     out.push(Decision::Resolve {
                         slot: slot.clone(),
                         needed_by_ns: at,
@@ -959,30 +1566,63 @@ impl Scheduler {
                     SlotState::Resolving
                 }
             };
-            let skip_reason = match state {
-                SlotState::Ready(d) if d > 0 => {
-                    self.slots.remove(&seq);
-                    self.current = Some(Current {
-                        seq,
-                        index: idx,
-                        start: at,
-                        end: at.saturating_add(d),
-                        kind: CurKind::Item,
-                    });
-                    self.next_seq += 1;
-                    self.warm = true;
-                    self.zero_run = 0;
-                    self.phase = Phase::Running;
-                    out.push(Decision::ItemStarted {
+            let hard = self.hard_time(idx);
+            // Hard-timed underrun: fill with black/silence until the hard time.
+            if let Some(h) = hard {
+                if h > at && !matches!(state, SlotState::Failed(_)) {
+                    self.set_current(seq, idx, at, h, CurKind::Fill, true);
+                    out.push(Decision::FillStarted {
                         slot,
                         at_ns: at,
-                        expected_end_ns: at.saturating_add(d),
+                        expected_end_ns: h,
                     });
                     return;
+                }
+            }
+            let skip_reason = match state {
+                SlotState::Ready(d) if d > 0 => {
+                    let late = hard.filter(|&h| at > h);
+                    let past = late.is_some_and(|h| {
+                        at >= h.saturating_add(d)
+                            || self.policy(idx) == crate::OverrunPolicy::SkipNext
+                    });
+                    if past {
+                        SkipReason::HardTimePassed
+                    } else {
+                        if let Some(h) = late {
+                            if at - h >= frame_start_ns(1, self.cfg.frame_rate) {
+                                out.push(Decision::HardTimeMissed {
+                                    slot: slot.clone(),
+                                    planned_ns: h,
+                                    actual_ns: at,
+                                });
+                            }
+                        }
+                        self.slots.remove(&seq);
+                        self.slot_item.remove(&seq);
+                        self.set_current(seq, idx, at, at.saturating_add(d), CurKind::Item, false);
+                        self.next_seq += 1;
+                        out.push(Decision::ItemStarted {
+                            slot,
+                            at_ns: at,
+                            expected_end_ns: at.saturating_add(d),
+                        });
+                        return;
+                    }
                 }
                 SlotState::Ready(_) => SkipReason::ZeroDuration,
                 SlotState::Failed(r) => SkipReason::ResolveFailed(r),
                 SlotState::Resolving => {
+                    if self.pending_take.is_some_and(|t| t.seq == seq) {
+                        // Waiting for a take target: black fill, open-ended, until it is ready.
+                        self.set_current(seq, idx, at, OPEN_END, CurKind::Fill, true);
+                        out.push(Decision::FillStarted {
+                            slot,
+                            at_ns: at,
+                            expected_end_ns: OPEN_END,
+                        });
+                        return;
+                    }
                     if !self.warm {
                         self.phase = Phase::WaitingFirst;
                         self.current = None;
@@ -992,8 +1632,12 @@ impl Scheduler {
                 }
             };
             self.slots.remove(&seq);
+            self.slot_item.remove(&seq);
             self.next_seq += 1;
-            let fill = if skip_reason == SkipReason::ZeroDuration {
+            let fill = if matches!(
+                skip_reason,
+                SkipReason::ZeroDuration | SkipReason::HardTimePassed
+            ) {
                 0
             } else {
                 self.fill_ns(self.durations[idx])
@@ -1004,16 +1648,7 @@ impl Scheduler {
                 reason: skip_reason,
             });
             if fill > 0 {
-                self.current = Some(Current {
-                    seq,
-                    index: idx,
-                    start: at,
-                    end: at.saturating_add(fill),
-                    kind: CurKind::Fill,
-                });
-                self.warm = true;
-                self.zero_run = 0;
-                self.phase = Phase::Running;
+                self.set_current(seq, idx, at, at.saturating_add(fill), CurKind::Fill, false);
                 out.push(Decision::FillStarted {
                     slot,
                     at_ns: at,
@@ -1033,9 +1668,29 @@ impl Scheduler {
         self.phase = Phase::Finished;
         self.current = None;
         self.slots.clear();
+        self.slot_item.clear();
+        self.pending_take = None;
         out.push(Decision::PlaylistEnded { at_ns: at, reason });
     }
 }
 
+/// Replay a recorded event log against a fresh scheduler and return all decisions in order.
+///
+/// A production incident can be reproduced from `(config, playlist, [(now_ns, Event)])`; the
+/// result is identical to what the live scheduler decided (determinism contract).
+pub fn replay(
+    playlist: Playlist,
+    cfg: SchedulerConfig,
+    log: &[(i64, Event)],
+) -> Result<Vec<Decision>, PlaylistError> {
+    let mut s = Scheduler::new(playlist, cfg)?;
+    Ok(log
+        .iter()
+        .flat_map(|(now, ev)| s.handle(*now, ev.clone()))
+        .collect())
+}
+
+#[cfg(test)]
+mod m3a_tests;
 #[cfg(test)]
 mod tests;

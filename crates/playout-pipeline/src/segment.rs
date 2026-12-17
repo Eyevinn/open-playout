@@ -90,7 +90,7 @@ impl Default for SegmentConfig {
 }
 
 /// Plays one resolved clip (optionally looping it). The playlist sequencer is
-/// [`crate::PlaylistSource`]; this type is the building block and a simple `ClipSource`.
+/// [`crate::SchedulerDriver`]; this type is the building block and a simple `ClipSource`.
 pub struct SegmentClip {
     clip: ResolvedClip,
     cfg: SegmentConfig,
@@ -729,7 +729,55 @@ pub struct TsPts {
     pub audio_min: Option<i64>,
 }
 
+/// One 33-bit PTS wrap in nanoseconds (2^33 ticks of 90 kHz).
+pub const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
+/// An unwrapped PTS is only moved by whole wraps when that brings it within this of the expected
+/// flow position; otherwise the stream is not on the flow timeline (modulo the wrap) and is left alone.
+const WRAP_ALIGN_TOL_NS: i64 = 30_000_000_000;
+
+/// Unwraps 33-bit 90 kHz PTS values on a monotonic basis: a jump of more than half a wrap
+/// between consecutive values is a wrap (forwards) or a B-frame reorder across it (backwards).
+#[derive(Debug, Default, Clone, Copy)]
+struct PtsUnwrap {
+    prev: Option<i64>,
+    off: i64,
+}
+
+impl PtsUnwrap {
+    const WRAP: i64 = 1 << 33;
+    fn push(&mut self, pts: i64) -> i64 {
+        if let Some(p) = self.prev {
+            let d = pts - p;
+            if d < -Self::WRAP / 2 {
+                self.off += Self::WRAP;
+            } else if d > Self::WRAP / 2 {
+                self.off -= Self::WRAP;
+            }
+        }
+        self.prev = Some(pts);
+        pts + self.off
+    }
+}
+
+/// Moves `raw` (container PTS in ns, possibly wrapped) by whole 33-bit wraps so it lies closest
+/// to `expected` (the flow position the object should start at, minus `ts_offset`), but only if
+/// that lands within [`WRAP_ALIGN_TOL_NS`] of it. Objects that start after the wrap carry small
+/// PTS values while the flow timeline is still before it.
+pub(crate) fn align_pts_to_expected(raw: i64, expected: i64) -> i64 {
+    let k = (expected - raw + PTS_WRAP_NS / 2).div_euclid(PTS_WRAP_NS);
+    let cand = raw + k * PTS_WRAP_NS;
+    if k != 0 && (expected - cand).abs() <= WRAP_ALIGN_TOL_NS {
+        cand
+    } else {
+        raw
+    }
+}
+
 /// Scans MPEG-TS packets for PES headers and returns the lowest video / audio PTS.
+///
+/// The 33-bit PTS is unwrapped per stream on a monotonic basis, so an object whose PTS crosses
+/// 2^33 reports the pre-wrap start (a value up to one wrap above the wrapped ones is fine);
+/// see [`align_pts_to_expected`] for objects lying entirely after the wrap.
 ///
 /// GStreamer's `tsdemux` does not output the container PTS: it rebases timestamps (on the
 /// PCR), so with ffmpeg-made segments (PCR runs 0.7 s behind the PTS, segments cut from
@@ -738,6 +786,7 @@ pub struct TsPts {
 /// re-anchored to the container PTS found here.
 pub fn scan_ts_pts(data: &[u8]) -> TsPts {
     let mut out = TsPts::default();
+    let (mut uv, mut ua) = (PtsUnwrap::default(), PtsUnwrap::default());
     // Resynchronise on the first 0x47 that is followed by another one 188 bytes later.
     let Some(start) = (0..data.len().min(188 * 4))
         .find(|&i| data[i] == 0x47 && data.get(i + 188).is_none_or(|b| *b == 0x47))
@@ -766,12 +815,12 @@ pub fn scan_ts_pts(data: &[u8]) -> TsPts {
             | ((b[2] as i64) >> 1) << 15
             | (b[3] as i64) << 7
             | (b[4] as i64) >> 1;
-        let ns = pts * 100_000 / 9;
-        let slot = match pes[3] {
-            0xE0..=0xEF => &mut out.video_min,
-            0xC0..=0xDF => &mut out.audio_min,
+        let (slot, un) = match pes[3] {
+            0xE0..=0xEF => (&mut out.video_min, &mut uv),
+            0xC0..=0xDF => (&mut out.audio_min, &mut ua),
             _ => continue,
         };
+        let ns = un.push(pts) * 100_000 / 9;
         *slot = Some(slot.map_or(ns, |m| m.min(ns)));
     }
     out
@@ -800,7 +849,12 @@ fn decode_segment(
     v.lock().unwrap().seg_frames = 0;
     a.lock().unwrap().seg_samples = 0;
     ctl.touch();
-    let raw = scan_ts_pts(&bytes);
+    let mut raw = scan_ts_pts(&bytes);
+    // An object lying after the 33-bit wrap carries small PTS while the flow position is
+    // still before it: shift by whole wraps to the expected position.
+    let expected = seg.start_ns - seg.ts_offset_ns;
+    raw.video_min = raw.video_min.map(|m| align_pts_to_expected(m, expected));
+    raw.audio_min = raw.audio_min.map(|m| align_pts_to_expected(m, expected));
     ctl.branches.store(0, Ordering::Release);
 
     let pipeline = gst::Pipeline::new();
@@ -1129,6 +1183,29 @@ mod tests {
         // 1 ns jitter in the timestamp does not move the frame.
         let ts = 1_001_000_000_000i64 / 30_000 * 7_001 + 1;
         assert_eq!(t.frame_of(ts), 7_001);
+    }
+
+    #[test]
+    fn pts_unwrap_and_alignment_around_2_pow_33() {
+        let mut u = PtsUnwrap::default();
+        let w = 1i64 << 33;
+        assert_eq!(u.push(w - 10), w - 10);
+        assert_eq!(u.push(5), w + 5); // forward wrap
+        assert_eq!(u.push(w - 3), w - 3); // B-frame reordered back across the wrap
+        assert_eq!(u.push(8), w + 8);
+        // An object after the wrap, flow still before: shifted by one wrap.
+        let exp = PTS_WRAP_NS + 2_000_000_000;
+        assert_eq!(align_pts_to_expected(2_000_000_000, exp), exp);
+        // Already aligned, or not on the flow timeline at all: untouched.
+        assert_eq!(align_pts_to_expected(exp, exp), exp);
+        assert_eq!(
+            align_pts_to_expected(1_400_000_000, 1_700_000_000_000_000_000),
+            1_400_000_000
+        );
+        assert_eq!(
+            align_pts_to_expected(3_000_000_000, 1_000_000_000),
+            3_000_000_000
+        );
     }
 
     #[test]

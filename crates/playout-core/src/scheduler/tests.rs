@@ -753,26 +753,6 @@ fn config_validation_enforces_preroll_invariants() {
 }
 
 #[test]
-fn m3_events_are_stubbed_safely() {
-    let mut s = Scheduler::new(playlist(&[10, 10], false), cfg()).unwrap();
-    let d = s.handle(
-        0,
-        Event::Cut {
-            request_id: 9,
-            if_match: None,
-        },
-    );
-    assert_eq!(
-        d,
-        vec![Decision::EditRejected {
-            request_id: 9,
-            rejection: crate::edit::EditRejection::NotImplemented
-        }]
-    );
-    assert!(s.handle(0, Event::OnAir { seq: 0, at_ns: 0 }).is_empty());
-}
-
-#[test]
 fn next_wake_is_min_of_transition_and_resolve() {
     let mut s = Scheduler::new(playlist(&[10, 10], false), cfg()).unwrap();
     assert_eq!(s.next_wake_ns(), None);

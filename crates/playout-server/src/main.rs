@@ -1,17 +1,15 @@
 //! playout-server: CLI entry point. Milestone 1 provides the `play` subcommand.
 
-// Control API skeleton (M3 Phase 0); wired into the server in slice M3a.
-#[allow(dead_code)]
 mod control;
 mod resolver;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use playout_core::Playlist;
+use playout_pipeline::SchedulerDriver;
 use playout_pipeline::{
     ClipSpec, Output, Playout, PlayoutConfig, ProgramConfig, ProgramFormat, SingleFile, SrtConfig,
 };
-use playout_pipeline::{PlaylistConfig, PlaylistSource};
 use resolver::{TamsAuthConfig, TamsResolver};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -97,6 +95,8 @@ enum Command {
         /// Extra TAMS origins a SAT may be sent to (comma separated; tests/private gateways).
         #[arg(long, env = "TAMS_ALLOW_GATEWAYS", value_delimiter = ',')]
         allow_gateway: Vec<String>,
+        #[command(flatten)]
+        control: control::ControlArgs,
     },
 }
 
@@ -168,6 +168,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             allow_gateway,
             tams_url,
             osc_service_id,
+            control,
         } => {
             if video_bitrate == 0 || audio_bitrate == 0 {
                 bail!("bitrates must be > 0");
@@ -201,16 +202,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 allow_gateways: allow_gateway,
                 static_token_origins: tams_url,
             }));
-            let pcfg = PlaylistConfig {
-                resolve_ahead: Duration::from_secs(resolve_ahead),
-                skip_fallback: Duration::from_secs(skip_fallback),
-                ..Default::default()
-            };
-            let source = PlaylistSource::from_playlist(
-                resolver,
-                &pl,
-                tokio::runtime::Handle::current(),
-                pcfg,
+            // Validates the control/scheduler settings at startup (e.g. SCTE-35 pre-roll < horizon).
+            // The driver overrides `timeline_origin_unix_ns` with the real program start.
+            let mut sched_cfg = control.scheduler_config(
+                (format.fps_num, format.fps_den),
+                i64::try_from(resolve_ahead)
+                    .unwrap_or(10)
+                    .saturating_mul(1_000_000_000),
+                unix_now_ns(),
+            )?;
+            // Black/silence for an item that cannot be resolved (0 = skip without fill).
+            sched_cfg.fill = playout_core::scheduler::FillPolicy::Fixed(
+                i64::try_from(skip_fallback)
+                    .unwrap_or(2)
+                    .saturating_mul(1_000_000_000),
             );
             let mut program = ProgramConfig::new(format, Output::Srt(srt.clone()));
             program.video_bitrate_kbps = video_bitrate;
@@ -219,11 +224,36 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 output = %srt, playlist = %pl.id, revision = pl.revision, items = pl.items.len(),
                 looping = pl.loop_playlist, "starting playlist playout"
             );
-            let playout =
-                Playout::start(PlayoutConfig::new(program), source).context("starting playout")?;
-            drive(playout).await
+            let playout = Playout::start_commanded(PlayoutConfig::new(program))
+                .context("starting playout")?;
+            let (driver, controller) = SchedulerDriver::start(
+                &playout,
+                sched_cfg,
+                pl,
+                resolver,
+                tokio::runtime::Handle::current(),
+            )
+            .context("starting scheduler driver")?;
+            // HTTP control API. A bind failure must not stop the output.
+            let http_args = control.clone();
+            let ctl = Arc::new(controller);
+            tokio::spawn(async move {
+                if let Err(e) = control::serve(&http_args, Some(ctl)).await {
+                    tracing::error!("{e:#}; continuing without the HTTP control API");
+                }
+            });
+            let code = drive(playout).await;
+            driver.stop();
+            code
         }
     }
+}
+
+fn unix_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Run until the output finishes or Ctrl-C, logging status periodically.

@@ -52,6 +52,13 @@ pub struct ProgramConfig {
     pub gop_seconds: u32,
     /// PCR interval in milliseconds (<= 100 per ETSI TR 101 290).
     pub pcr_interval_ms: u32,
+    /// Encoder VBV buffer in ms (default 140: cpb = bitrate * 0.14 s = 560 kbit at 4000 kbit/s; x264enc
+    /// derives vbv-maxrate = bitrate and bufsize from it and signals both in the SPS HRD). After a long
+    /// black/silence fill the CBR buffer is full, so the first IDR of the next item could otherwise be
+    /// delivered up to a whole buffer after its DTS (`tr.stc_dts`): measured 1000 ms -> 750 ms late,
+    /// 250 -> 96 ms late, 200 -> 9 ms late, 140 -> on time. The first IDR after a fill needs ~570 kbit
+    /// (S6b), so no value passes both `tr.stc_dts` and a strict `video.vbv_underflow` there.
+    pub vbv_buf_ms: u32,
     /// Delay between (re)connect attempts of the output.
     pub reconnect_delay: Duration,
 }
@@ -66,6 +73,11 @@ impl ProgramConfig {
             mux_bitrate_kbps: None,
             gop_seconds: 2,
             pcr_interval_ms: 40,
+            // `PLAYOUT_VBV_BUF_MS` overrides the default (tuning / experiments).
+            vbv_buf_ms: std::env::var("PLAYOUT_VBV_BUF_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(140),
             reconnect_delay: Duration::from_secs(1),
         }
     }
@@ -139,8 +151,9 @@ impl ProgramPipeline {
         venc.set_property("bframes", 0u32);
         venc.set_property("byte-stream", true);
         venc.set_property("aud", true);
-        // ~1 s VBV buffer and HRD CBR signalling so the encoder pads to the target rate.
-        venc.set_property("vbv-buf-capacity", 1000u32);
+        // Small VBV buffer (see `ProgramConfig::vbv_buf_ms`) and HRD CBR signalling so the encoder
+        // pads to the target rate.
+        venc.set_property("vbv-buf-capacity", cfg.vbv_buf_ms.max(40));
         // NB: the x264enc `nal-hrd` element property overrides `option-string`, so HRD
         // must be set as a property (found by the quality gate, TR/H.264 Annex C).
         venc.set_property_from_str("nal-hrd", "cbr");

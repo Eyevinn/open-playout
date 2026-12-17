@@ -1,7 +1,7 @@
 //! `ClipResolver` backed by `tams-client`: one client per TAMS store origin, built lazily
 //! from a shared auth configuration (ADR 0001 §14).
 
-use playout_core::{PlaylistItem, ResolvedClip};
+use playout_core::{FlowFormat, PlaylistItem, Preflight, ResolvedClip};
 use playout_pipeline::{ClipResolver, ResolveError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -126,6 +126,15 @@ impl ClipResolver for TamsResolver {
     async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
         let client = self.client_for(&item.tams.store)?;
         client.resolve(item).await.map_err(map_err)
+    }
+
+    async fn preflight(
+        &self,
+        item: &PlaylistItem,
+        program: &FlowFormat,
+    ) -> Result<Preflight, ResolveError> {
+        let client = self.client_for(&item.tams.store)?;
+        client.preflight(&item.tams, program).await.map_err(map_err)
     }
 }
 

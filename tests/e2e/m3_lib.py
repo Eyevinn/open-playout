@@ -155,7 +155,7 @@ class Control:
     def status(self): return self.request("GET", "/status")
     def events(self, since=0): return self.request("GET", f"/events?since={since}")
     def openapi(self): return self.request("GET", "/openapi.json")
-    def cut(self, if_match=None): return self.request("POST", "/cut", {"if_match": if_match} if if_match is not None else {})
+    def cut(self, if_match=None): return self.request("POST", "/cut", {}, self._im(if_match))
 
     def patch(self, op: dict, if_match=None, take=False) -> Resp:
         """PATCH /playlist with one EditOp (`{"op": "replace_item", "item_id": .., "item": {..}}`, insert/remove/append)."""
@@ -165,10 +165,7 @@ class Control:
         return self.request("PATCH", "/playlist", body, self._im(if_match))
 
     def take(self, item_id, if_match=None):
-        b = {"item_id": item_id}
-        if if_match is not None:
-            b["if_match"] = if_match
-        return self.request("POST", "/take", b)
+        return self.request("POST", "/take", {"item_id": item_id}, self._im(if_match))
 
     # edit-op builders
     @staticmethod
