@@ -1,30 +1,123 @@
-//! Playlist model and validation. No GStreamer or network dependencies.
+//! Playlist model, validation, scheduling and SCTE-35 model. No GStreamer, network or
+//! async-runtime dependencies: everything here is pure and deterministically testable.
+//!
+//! Modules:
+//! * [`timerange`]: exact-ns TAMS timerange parsing (small copy; `tams-client` has the full one).
+//! * [`scheduler`]: the sequential playback state machine (clock and events in, decisions out),
+//!   including the frozen-horizon calculation (ADR 0001 §12).
+//! * [`scte35`]: cue helpers and absolute cue positioning (ADR 0001 §13, modelled only in M2).
+//! * [`edit`]: inert M3 types (edit operations, frozen horizon configuration).
+
+pub mod edit;
+pub mod scheduler;
+pub mod scte35;
+pub mod timerange;
+mod validate;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Errors from loading or validating a [`Playlist`]. Item-level errors carry the item id
+/// (or index when the id itself is the problem) so callers can report precisely.
 #[derive(Debug, thiserror::Error)]
 pub enum PlaylistError {
+    /// The JSON could not be parsed into the playlist model.
     #[error("invalid playlist json: {0}")]
     Json(#[from] serde_json::Error),
+    /// The playlist has no items.
     #[error("playlist has no items")]
     Empty,
+    /// Item at this index has a timerange whose end is not after its start.
     #[error("item {0}: timerange end must be after start")]
     BadTimerange(usize),
+    /// Item id is empty or whitespace.
+    #[error("item {index}: id must not be empty")]
+    EmptyItemId {
+        /// Position of the item in the playlist.
+        index: usize,
+    },
+    /// Two items share an id.
+    #[error("duplicate item id {id:?} (items {first} and {second})")]
+    DuplicateItemId {
+        /// The repeated id.
+        id: String,
+        /// Index of first occurrence.
+        first: usize,
+        /// Index of second occurrence.
+        second: usize,
+    },
+    /// The timerange string is not a valid TAMS timerange.
+    #[error("item {item:?}: invalid timerange: {source}")]
+    InvalidTimerange {
+        /// Item id.
+        item: String,
+        /// Parse failure.
+        #[source]
+        source: timerange::TimeRangeError,
+    },
+    /// The timerange has no start or no end (live/open-ended items are not supported before M3).
+    #[error("item {item:?}: timerange must have both start and end")]
+    UnboundedTimerange {
+        /// Item id.
+        item: String,
+    },
+    /// The TAMS store URL is not a plain http(s) URL.
+    #[error("item {item:?}: invalid store url: {reason}")]
+    InvalidStore {
+        /// Item id.
+        item: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// A flow id is the nil UUID.
+    #[error("item {item:?}: {field} must not be the nil uuid")]
+    NilFlowId {
+        /// Item id.
+        item: String,
+        /// `flow_id` or `audio_flows[i]`.
+        field: String,
+    },
+    /// The same flow id appears twice in one item (video and audio, or audio repeated).
+    #[error("item {item:?}: flow {flow} listed more than once")]
+    DuplicateFlow {
+        /// Item id.
+        item: String,
+        /// The repeated flow id.
+        flow: Uuid,
+    },
+    /// A SCTE-35 cue failed its sanity check.
+    #[error("item {item:?}: scte35 cue {cue_index}: {reason}")]
+    InvalidCue {
+        /// Item id.
+        item: String,
+        /// Index in the item's cue list.
+        cue_index: usize,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 /// Reference to media in a TAMS store (Time-addressable Media Store).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TamsRef {
-    /// Base URL of the TAMS service, e.g. https://tams.example.com
+    /// Base URL of the TAMS service, e.g. <https://tams.example.com>
     pub store: String,
     /// Flow id (video flow). Audio flows are resolved via the flow's source collection
     /// or listed explicitly in `audio_flows`.
     pub flow_id: Uuid,
     #[serde(default)]
     pub audio_flows: Vec<Uuid>,
-    /// TAMS timerange string, e.g. "[0:0_10:0)". Parsed in tams-client.
+    /// TAMS timerange string, e.g. "[0:0_10:0)". Validated in playout-core via
+    /// [`timerange`]; fully resolved against the store in tams-client.
     pub timerange: String,
+}
+
+impl TamsRef {
+    /// Parse `timerange` into exact half-open `[start, end)` TAI nanoseconds.
+    /// Requires both bounds; does not check `end > start` (see [`Playlist::validate`]).
+    pub fn range_ns(&self) -> Result<(i64, i64), timerange::TimeRangeError> {
+        timerange::TimeRange::parse(&self.timerange)?.half_open_ns()
+    }
 }
 
 /// Where an offset is measured from.
@@ -35,7 +128,7 @@ pub enum CueAnchor {
     ItemEnd,
 }
 
-/// SCTE-35 cue generated from the playlist (ADR 0001 §12).
+/// SCTE-35 cue generated from the playlist (ADR 0001 §13).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Scte35Cue {
@@ -95,17 +188,29 @@ pub struct Playlist {
 }
 
 impl Playlist {
+    /// Parse JSON and [`validate`](Self::validate).
     pub fn from_json(s: &str) -> Result<Self, PlaylistError> {
         let p: Playlist = serde_json::from_str(s)?;
         p.validate()?;
         Ok(p)
     }
 
+    /// Validate structure: non-empty, unique non-empty item ids, valid bounded timeranges
+    /// with `end > start`, non-nil unique flow ids, http(s) store URLs without embedded
+    /// credentials, and sane SCTE-35 cues. Reports the first problem found, in item order.
+    /// Does not contact any store.
     pub fn validate(&self) -> Result<(), PlaylistError> {
-        if self.items.is_empty() {
-            return Err(PlaylistError::Empty);
-        }
-        Ok(())
+        validate::validate_playlist(self)
+    }
+
+    /// Nominal duration of each item in ns (`end - start` of its timerange).
+    /// Fails like [`validate`](Self::validate) on a bad timerange.
+    pub fn item_durations_ns(&self) -> Result<Vec<i64>, PlaylistError> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| validate::item_duration_ns(i, it))
+            .collect()
     }
 }
 

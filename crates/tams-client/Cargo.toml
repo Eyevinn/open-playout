@@ -2,9 +2,21 @@
 name = "tams-client"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
+description = "Async TAMS (Time-addressable Media Store) client for Open Playout: flows, segments, presigned URLs, OSC/static auth, TAI timeranges."
 
 [dependencies]
+playout-core = { path = "../playout-core" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
+tracing.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+base64 = "0.22"
+
+[dev-dependencies]
+wiremock = "0.6"
+proptest = "1"
+tokio = { workspace = true, features = ["full", "test-util"] }

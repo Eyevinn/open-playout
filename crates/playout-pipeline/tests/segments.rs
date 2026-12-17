@@ -1,0 +1,954 @@
+//! M2 tests: segment clips and playlists played from a local HTTP server that serves
+//! MPEG-TS segments (1280x720@25 H.264 + AAC 48 kHz) generated with videotestsrc /
+//! audiotestsrc. Frame-exactness is proven by comparing decoded frame hashes against a
+//! reference decode of the same segments; continuity by analysing the produced TS.
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use playout_core::{MediaSegment, Playlist, PlaylistItem, ResolvedClip};
+use playout_pipeline::*;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SEC: i64 = 1_000_000_000;
+const FRAME: i64 = 40_000_000;
+const FLOW_BASE: i64 = 1_000 * SEC;
+
+fn init() {
+    // The test server is on loopback: never go through a proxy configured in the environment.
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    gst::init().unwrap();
+}
+
+/// Engine tests run one at a time: each runs a real-time 720p encoder.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static L: Mutex<()> = Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------------
+// Test HTTP server (std only)
+// ---------------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum Route {
+    Body(Arc<Vec<u8>>),
+    Status(u16),
+    /// Fails with `status` this many times, then serves the body.
+    Flaky {
+        remaining: Arc<AtomicI32>,
+        status: u16,
+        body: Arc<Vec<u8>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Req {
+    path: String,
+    headers: Vec<String>,
+}
+
+struct TestServer {
+    port: u16,
+    routes: Arc<Mutex<HashMap<String, Route>>>,
+    reqs: Arc<Mutex<Vec<Req>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Arc<Mutex<HashMap<String, Route>>> = Default::default();
+        let reqs: Arc<Mutex<Vec<Req>>> = Default::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let (routes, reqs, stop) = (routes.clone(), reqs.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((conn, _)) => {
+                            let (routes, reqs) = (routes.clone(), reqs.clone());
+                            std::thread::spawn(move || serve(conn, routes, reqs));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+        }
+        Self {
+            port,
+            routes,
+            reqs,
+            stop,
+        }
+    }
+
+    fn route(&self, path: &str, r: Route) {
+        self.routes.lock().unwrap().insert(path.to_string(), r);
+    }
+
+    /// Presigned-looking URL: the query carries a secret that must never be logged.
+    fn url(&self, path: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}{path}?X-Amz-Signature=SECRET{}",
+            self.port,
+            path.len()
+        )
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn serve(conn: TcpStream, routes: Arc<Mutex<HashMap<String, Route>>>, reqs: Arc<Mutex<Vec<Req>>>) {
+    // Accepted sockets inherit the listener's non-blocking mode on BSD/macOS.
+    conn.set_nonblocking(false).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut rd = BufReader::new(conn.try_clone().unwrap());
+    let mut line = String::new();
+    if rd.read_line(&mut line).is_err() {
+        return;
+    }
+    let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut headers = vec![];
+    loop {
+        let mut h = String::new();
+        if rd.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+            break;
+        }
+        headers.push(h.trim().to_ascii_lowercase());
+    }
+    reqs.lock().unwrap().push(Req {
+        path: target.clone(),
+        headers,
+    });
+    let path = target.split('?').next().unwrap().to_string();
+    let route = routes.lock().unwrap().get(&path).cloned();
+    let (status, body): (u16, Arc<Vec<u8>>) = match route {
+        Some(Route::Body(b)) => (200, b),
+        Some(Route::Status(s)) => (s, Arc::new(vec![])),
+        Some(Route::Flaky {
+            remaining,
+            status,
+            body,
+        }) => {
+            if remaining.fetch_sub(1, Ordering::AcqRel) > 0 {
+                (status, Arc::new(vec![]))
+            } else {
+                (200, body)
+            }
+        }
+        None => (404, Arc::new(vec![])),
+    };
+    let mut out = conn;
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = out.write_all(&body);
+    let _ = out.flush();
+    let mut sink = [0u8; 64];
+    let _ = rd.get_mut().read(&mut sink);
+}
+
+// ---------------------------------------------------------------------------------
+// Segment generation and reference decode
+// ---------------------------------------------------------------------------------
+
+/// One generated 2 s MPEG-TS object plus its reference decode.
+struct Seg {
+    bytes: Arc<Vec<u8>>,
+    /// Object-time PTS of the first video frame.
+    first_pts: i64,
+    /// Hash of every decoded I420 frame, in presentation order.
+    frames: Vec<u64>,
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn run_to_eos(p: &gst::Pipeline) {
+    p.set_state(gst::State::Playing).unwrap();
+    for m in p
+        .bus()
+        .unwrap()
+        .iter_timed(gst::ClockTime::from_seconds(60))
+    {
+        match m.view() {
+            gst::MessageView::Eos(_) => break,
+            gst::MessageView::Error(e) => panic!("pipeline failed: {} {:?}", e.error(), e.debug()),
+            _ => {}
+        }
+    }
+    p.set_state(gst::State::Null).unwrap();
+}
+
+/// `pattern`: videotestsrc pattern; `base_ns`: object timestamp base.
+fn gen_segment(dir: &Path, name: &str, pattern: &str, base_ns: i64) -> Seg {
+    init();
+    let path = dir.join(name);
+    let desc = format!(
+        "videotestsrc num-buffers=50 pattern={pattern} timestamp-offset={base_ns} \
+         ! video/x-raw,width=1280,height=720,framerate=25/1,format=I420 \
+         ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=25 bframes=0 bitrate=3000 \
+         ! h264parse ! mux. \
+         audiotestsrc num-buffers=94 samplesperbuffer=1024 freq=440 timestamp-offset={base_ns} \
+         ! audio/x-raw,rate=48000,channels=2 ! audioconvert ! avenc_aac ! aacparse ! mux. \
+         mpegtsmux name=mux ! filesink location={}",
+        path.display()
+    );
+    let p = gst::parse::launch(&desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    run_to_eos(&p);
+    let bytes = std::fs::read(&path).unwrap();
+    let (first_pts, frames) = reference_decode(&path);
+    assert_eq!(frames.len(), 50, "reference decode of {name}");
+    Seg {
+        bytes: Arc::new(bytes),
+        first_pts,
+        frames,
+    }
+}
+
+fn reference_decode(path: &Path) -> (i64, Vec<u64>) {
+    let desc = format!(
+        "filesrc location={} ! tsdemux ! h264parse ! avdec_h264 ! videoconvert \
+         ! video/x-raw,format=I420 ! appsink name=s sync=false",
+        path.display()
+    );
+    let p = gst::parse::launch(&desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let got: Arc<Mutex<Vec<(i64, u64)>>> = Default::default();
+    let sink = p
+        .by_name("s")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    let g = got.clone();
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |s| {
+                let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let buf = sample.buffer().unwrap();
+                let map = buf.map_readable().unwrap();
+                g.lock().unwrap().push((
+                    buf.pts().unwrap().nseconds() as i64,
+                    hash_bytes(map.as_slice()),
+                ));
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    run_to_eos(&p);
+    let v = got.lock().unwrap();
+    (v[0].0, v.iter().map(|x| x.1).collect())
+}
+
+/// Four distinct noise segments (unique frames), generated once and shared by all tests.
+fn pool() -> &'static Vec<Seg> {
+    static POOL: OnceLock<Vec<Seg>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        // Different object timestamp bases: every segment boundary is a discontinuity
+        // in object time that ts_offset has to absorb.
+        [3 * SEC, 10 * SEC, SEC, 20 * SEC]
+            .iter()
+            .enumerate()
+            .map(|(i, base)| gen_segment(dir.path(), &format!("s{i}.ts"), "snow", *base))
+            .collect()
+    })
+}
+
+/// Registers segments of an item on the server; segment k covers
+/// `[flow_base + 2k s, + 2 s)` on the flow timeline.
+fn publish(server: &TestServer, item: &str, segs: &[&Seg], flow_base: i64) -> Vec<MediaSegment> {
+    segs.iter()
+        .enumerate()
+        .map(|(k, s)| {
+            let path = format!("/{item}/{k}.ts");
+            server.route(&path, Route::Body(s.bytes.clone()));
+            let start = flow_base + k as i64 * 2 * SEC;
+            MediaSegment {
+                object_id: format!("{item}-{k}"),
+                urls: vec![server.url(&path)],
+                start_ns: start,
+                end_ns: start + 2 * SEC,
+                ts_offset_ns: start - s.first_pts,
+                object_range_ns: None,
+            }
+        })
+        .collect()
+}
+
+fn format_720p() -> playout_core::FlowFormat {
+    playout_core::FlowFormat {
+        width: Some(1280),
+        height: Some(720),
+        frame_rate: Some((25, 1)),
+        video_codec: Some("video/h264".into()),
+        container: Some("video/mp2t".into()),
+        audio_channels: Some(2),
+        audio_sample_rate: Some(48_000),
+    }
+}
+
+fn clip(item: &str, segments: Vec<MediaSegment>, in_ns: i64, out_ns: i64) -> ResolvedClip {
+    ResolvedClip {
+        item_id: item.into(),
+        format: format_720p(),
+        segments,
+        in_ns,
+        out_ns,
+    }
+}
+
+fn fast_http() -> SegmentConfig {
+    SegmentConfig {
+        http: HttpConfig {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(10),
+            max_rounds: 3,
+            backoff_initial: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(100),
+            ..HttpConfig::default()
+        },
+        stall_timeout: Duration::from_secs(4),
+        ..SegmentConfig::default()
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Draining a decoder directly
+// ---------------------------------------------------------------------------------
+
+struct Drained {
+    frames: Vec<gst::Buffer>,
+    audio_samples: usize,
+}
+
+fn drain(dec: &ClipDecoder) -> Drained {
+    let (vq, aq) = (dec.video.as_ref().unwrap(), dec.audio.as_ref().unwrap());
+    let mut frames = vec![];
+    let mut audio_bytes = 0usize;
+    let end = Instant::now() + Duration::from_secs(30);
+    while !(vq.is_drained() && aq.is_drained()) {
+        assert!(Instant::now() < end, "decoder did not finish");
+        assert!(dec.poll_error().is_none(), "{:?}", dec.poll_error());
+        let mut any = false;
+        while let Some(b) = vq.pop() {
+            frames.push(b);
+            any = true;
+        }
+        while let Some(b) = aq.pop() {
+            audio_bytes += b.size();
+            any = true;
+        }
+        if !any {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Drained {
+        frames,
+        audio_samples: audio_bytes / 8,
+    }
+}
+
+fn frame_hash(b: &gst::Buffer) -> u64 {
+    hash_bytes(b.map_readable().unwrap().as_slice())
+}
+
+fn open(
+    c: &ResolvedClip,
+    cfg: &SegmentConfig,
+    status: &StatusHandle,
+) -> Result<ClipDecoder, ClipError> {
+    open_clip(
+        c,
+        &OpenCtx {
+            format: ProgramFormat::default(),
+            queues: QueueSizes::default(),
+            status: status.clone(),
+        },
+        cfg,
+    )
+}
+
+/// All reference frame hashes of segments `0..n` of the pool in flow order.
+fn reference(n: usize) -> Vec<u64> {
+    pool()[..n].iter().flat_map(|s| s.frames.clone()).collect()
+}
+
+// ---------------------------------------------------------------------------------
+// Tests: clip level
+// ---------------------------------------------------------------------------------
+
+#[test]
+fn multi_segment_clip_is_trimmed_to_exact_frames() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool().iter().collect();
+    let media = publish(&server, "a", &segs, FLOW_BASE);
+    let reference = reference(4);
+
+    // Frame aligned, mid-segment on both ends: 2.48 s .. 6.20 s = frames 62..155.
+    let c = clip(
+        "a",
+        media.clone(),
+        FLOW_BASE + 2_480_000_000,
+        FLOW_BASE + 6_200_000_000,
+    );
+    let status = StatusHandle::default();
+    let dec = open(&c, &fast_http(), &status).unwrap();
+    let d = drain(&dec);
+    assert_eq!(d.frames.len(), 93);
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(
+        got,
+        reference[62..155],
+        "trimmed frames are not the expected source frames"
+    );
+    // Matching audio span, to the sample: 3.72 s * 48 kHz.
+    assert_eq!(d.audio_samples, 178_560);
+    let st = status.snapshot();
+    assert_eq!(st.fill_video_frames, 0, "{st:?}");
+    assert_eq!(st.segments_failed, 0);
+
+    // In-point between frames: first frame at or after it (2.52 s = frame 63), out 6.20.
+    let c = clip(
+        "a",
+        media,
+        FLOW_BASE + 2_490_000_000,
+        FLOW_BASE + 6_200_000_000,
+    );
+    let dec = open(&c, &fast_http(), &StatusHandle::default()).unwrap();
+    let d = drain(&dec);
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(got, reference[63..155]);
+    assert_eq!(d.audio_samples, 178_080); // 3.71 s
+}
+
+#[test]
+fn url_failover_retry_and_no_credentials() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool()[..3].iter().collect();
+    let mut media = publish(&server, "f", &segs, FLOW_BASE);
+    let good0 = media[0].urls[0].clone();
+    // seg0: dead host, then HTTP 500, then the good URL.
+    media[0].urls = vec![
+        "http://127.0.0.1:1/dead.ts?X-Amz-Signature=SECRETDEAD".into(),
+        server.url("/err500.ts"),
+        good0,
+    ];
+    server.route("/err500.ts", Route::Status(500));
+    // seg1: transient 503 twice, then ok (single URL: retried with backoff).
+    let body1 = pool()[1].bytes.clone();
+    server.route(
+        "/f/1.ts",
+        Route::Flaky {
+            remaining: Arc::new(AtomicI32::new(2)),
+            status: 503,
+            body: body1,
+        },
+    );
+    // seg2: first URL expired (403 is permanent for that URL), failover to a mirror.
+    let good2 = media[2].urls[0].clone();
+    server.route("/exp.ts", Route::Status(403));
+    media[2].urls = vec![server.url("/exp.ts"), good2];
+
+    let c = clip("f", media, FLOW_BASE, FLOW_BASE + 6 * SEC);
+    let status = StatusHandle::default();
+    let dec = open(&c, &fast_http(), &status).unwrap();
+    let d = drain(&dec);
+    assert_eq!(d.frames.len(), 150);
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(got, reference(3), "all segments must arrive in order");
+    let st = status.snapshot();
+    assert_eq!(st.segments_failed, 0, "{st:?}");
+    assert_eq!(st.fill_video_frames, 0);
+    assert!(st.url_failovers >= 3, "{st:?}"); // seg0: 2, seg2: 1
+    assert!(st.segment_retries >= 2, "{st:?}"); // seg0 round 2 not needed; seg1: 2 retries
+                                                // No credentials of ours reach the storage URLs; the presigned query does.
+    let reqs = server.reqs.lock().unwrap();
+    assert!(!reqs.is_empty());
+    for r in reqs.iter() {
+        assert!(r.path.contains("X-Amz-Signature="), "{r:?}");
+        for h in &r.headers {
+            assert!(
+                !h.starts_with("authorization")
+                    && !h.starts_with("cookie")
+                    && !h.starts_with("x-jwt"),
+                "credential header sent to presigned URL: {h}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dead_segments_are_filled_counted_and_do_not_stop_the_clip() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool().iter().collect();
+    let media = {
+        let mut m = publish(&server, "d", &segs, FLOW_BASE);
+        // seg1: gone (404 on every URL). seg3: not MPEG-TS at all.
+        server.route("/d/1.ts", Route::Status(404));
+        server.route("/d/3.ts", Route::Body(Arc::new(vec![0x42; 50_000])));
+        m[1].urls.push(server.url("/d/1b.ts")); // second URL, also unknown -> 404
+        m
+    };
+    let c = clip("d", media, FLOW_BASE, FLOW_BASE + 8 * SEC);
+    let status = StatusHandle::default();
+    let dec = open(&c, &fast_http(), &status).unwrap();
+    let d = drain(&dec);
+    assert_eq!(
+        d.frames.len(),
+        200,
+        "clip length must be exact despite dead segments"
+    );
+    assert_eq!(d.audio_samples, 8 * 48_000);
+    let refs = reference(4);
+    let hashes: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(hashes[..50], refs[..50]);
+    assert_eq!(hashes[100..150], refs[100..150]);
+    for b in d.frames[50..100].iter().chain(&d.frames[150..200]) {
+        let m = b.map_readable().unwrap();
+        assert!(
+            m.as_slice()[..1280 * 720].iter().all(|&y| y == 16),
+            "fill must be black"
+        );
+    }
+    let st = status.snapshot();
+    assert_eq!(st.segments_failed, 2, "{st:?}");
+    assert_eq!(st.fill_video_frames, 100, "{st:?}");
+    assert!(st.fill_audio_chunks >= 180, "{st:?}");
+    assert_eq!(
+        st.events
+            .iter()
+            .filter(|e| e.kind == EventKind::SegmentFailed)
+            .count(),
+        2
+    );
+    // Query strings (the presigned secret) never reach status text.
+    let text = format!("{st:?}");
+    assert!(!text.contains("SECRET"), "{text}");
+}
+
+#[test]
+fn format_mismatch_is_rejected_before_air() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool()[..1].iter().collect();
+    let media = publish(&server, "m", &segs, FLOW_BASE);
+    let mut c = clip("m", media, FLOW_BASE, FLOW_BASE + 2 * SEC);
+    c.format.width = Some(1920);
+    c.format.height = Some(1080);
+    let e = open(&c, &fast_http(), &StatusHandle::default())
+        .err()
+        .unwrap();
+    assert!(matches!(e, ClipError::FormatMismatch { .. }), "{e}");
+    assert!(e.to_string().contains("1920x1080") && e.to_string().contains("no scaling"));
+    assert!(
+        server.reqs.lock().unwrap().is_empty(),
+        "must not fetch before validating"
+    );
+    c.format = format_720p();
+    c.format.frame_rate = Some((30000, 1001));
+    let e = open(&c, &fast_http(), &StatusHandle::default())
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("frame rate"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------
+// Tests: playlist through the engine
+// ---------------------------------------------------------------------------------
+
+struct MapResolver {
+    clips: HashMap<String, ResolvedClip>,
+    failing: HashSet<String>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl ClipResolver for MapResolver {
+    async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
+        self.calls.lock().unwrap().push(item.id.clone());
+        if self.failing.contains(&item.id) {
+            return Err(ResolveError::NotFound(format!("flow of {}", item.id)));
+        }
+        self.clips
+            .get(&item.id)
+            .cloned()
+            .ok_or_else(|| ResolveError::NotFound(item.id.clone()))
+    }
+}
+
+fn playlist(ids: &[&str], looping: bool) -> Playlist {
+    let items: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"{{"id":"{id}","tams":{{"store":"http://unused","flow_id":"11111111-1111-4111-8111-111111111111","timerange":"[0:0_1:0)"}}}}"#
+            )
+        })
+        .collect();
+    Playlist::from_json(&format!(
+        r#"{{"id":"pl","loop":{looping},"items":[{}]}}"#,
+        items.join(",")
+    ))
+    .unwrap()
+}
+
+fn engine_cfg(out: &Path) -> PlayoutConfig {
+    let mut p = ProgramConfig::new(ProgramFormat::default(), Output::File(out.to_path_buf()));
+    p.video_bitrate_kbps = 3000;
+    PlayoutConfig::new(p)
+}
+
+struct TsInfo {
+    video_pts: Vec<i64>,
+    audio_pts: Vec<i64>,
+}
+
+fn analyze_ts(path: &Path) -> TsInfo {
+    let desc = format!(
+        "filesrc location={} ! tsdemux name=d \
+         d. ! queue ! h264parse ! appsink name=v sync=false \
+         d. ! queue ! aacparse ! appsink name=a sync=false",
+        path.display()
+    );
+    let p = gst::parse::launch(&desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let vals: Arc<Mutex<(Vec<i64>, Vec<i64>)>> = Default::default();
+    for (name, is_video) in [("v", true), ("a", false)] {
+        let sink = p
+            .by_name(name)
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        let vals = vals.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(pts) = sample.buffer().and_then(|b| b.pts()) {
+                        let mut v = vals.lock().unwrap();
+                        if is_video {
+                            v.0.push(pts.nseconds() as i64)
+                        } else {
+                            v.1.push(pts.nseconds() as i64)
+                        }
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+    }
+    run_to_eos(&p);
+    let v = vals.lock().unwrap();
+    TsInfo {
+        video_pts: v.0.clone(),
+        audio_pts: v.1.clone(),
+    }
+}
+
+fn assert_continuous(ts: &TsInfo) {
+    for w in ts.video_pts.windows(2) {
+        assert_eq!(w[1] - w[0], FRAME, "video PTS gap: {} -> {}", w[0], w[1]);
+    }
+    for w in ts.audio_pts.windows(2) {
+        let d = w[1] - w[0];
+        assert!(
+            (d - 21_333_333).abs() < 100_000,
+            "audio PTS gap {d} ns at {}",
+            w[0]
+        );
+    }
+}
+
+fn wait_finished(p: &Playout, secs: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !p.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "playout did not finish: {:?}",
+            p.status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct World {
+    rt: tokio::runtime::Runtime,
+    server: TestServer,
+}
+
+fn world() -> World {
+    init();
+    World {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        server: TestServer::start(),
+    }
+}
+
+fn source(
+    w: &World,
+    pl: &Playlist,
+    resolver: MapResolver,
+    cfg: PlaylistConfig,
+) -> (PlaylistSource<MapResolver>, Arc<MapResolver>) {
+    let r = Arc::new(resolver);
+    (
+        PlaylistSource::from_playlist(r.clone(), pl, w.rt.handle().clone(), cfg),
+        r,
+    )
+}
+
+fn pl_cfg() -> PlaylistConfig {
+    PlaylistConfig {
+        segment: fast_http(),
+        skip_fallback: Duration::from_millis(400),
+        ..PlaylistConfig::default()
+    }
+}
+
+#[test]
+fn three_item_playlist_is_gapless_with_exact_frame_count() {
+    let _g = serial();
+    let w = world();
+    let pool = pool();
+    // a: 2 segments trimmed mid-segment: 0.0 .. 3.0 s = 75 frames
+    // b: 2 segments, 0.2 .. 3.0 s = 70 frames
+    // c: 1 segment, full 2 s = 50 frames
+    let a = clip(
+        "a",
+        publish(&w.server, "a", &[&pool[0], &pool[1]], FLOW_BASE),
+        FLOW_BASE,
+        FLOW_BASE + 3 * SEC,
+    );
+    let b = clip(
+        "b",
+        publish(&w.server, "b", &[&pool[2], &pool[3]], FLOW_BASE + 500 * SEC),
+        FLOW_BASE + 500 * SEC + 200_000_000,
+        FLOW_BASE + 503 * SEC,
+    );
+    let c = clip(
+        "c",
+        publish(&w.server, "c", &[&pool[1]], FLOW_BASE + 900 * SEC),
+        FLOW_BASE + 900 * SEC,
+        FLOW_BASE + 902 * SEC,
+    );
+    let expected_frames = 75 + 70 + 50;
+    let pl = playlist(&["a", "b", "c"], false);
+    let (src, resolver) = source(
+        &w,
+        &pl,
+        MapResolver {
+            clips: [("a", a), ("b", b), ("c", c)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            failing: Default::default(),
+            calls: Default::default(),
+        },
+        pl_cfg(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let p = Playout::start(engine_cfg(&out), src).unwrap();
+
+    // Sample the status while on air: item ids, indexes and progress are reported.
+    let mut seen: Vec<(String, usize)> = vec![];
+    let mut max_progress = 0.0f64;
+    let end = Instant::now() + Duration::from_secs(60);
+    while !p.is_finished() {
+        assert!(Instant::now() < end, "{:?}", p.status());
+        if let Some(cur) = p.status().current {
+            let key = (cur.item_id.clone().unwrap(), cur.playlist_index.unwrap());
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+            max_progress = max_progress.max(cur.progress().unwrap_or(0.0));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let st = p.wait();
+    assert_eq!(
+        seen,
+        vec![("a".into(), 0), ("b".into(), 1), ("c".into(), 2)],
+        "{st:?}"
+    );
+    assert!(max_progress > 0.5);
+    assert_eq!(st.clips_completed, 3, "{st:?}");
+    assert_eq!(
+        st.clips_failed + st.items_skipped + st.segments_failed,
+        0,
+        "{st:?}"
+    );
+    assert_eq!(
+        st.fill_video_frames, 0,
+        "transitions must be gapless: {st:?}"
+    );
+    assert_eq!(st.underflows, 0, "{st:?}");
+    assert_eq!(*resolver.calls.lock().unwrap(), vec!["a", "b", "c"]);
+
+    let ts = analyze_ts(&out);
+    assert_eq!(
+        ts.video_pts.len(),
+        expected_frames,
+        "exact total frame count"
+    );
+    assert_continuous(&ts);
+    let span = ts.video_pts.last().unwrap() - ts.video_pts[0];
+    assert_eq!(span, (expected_frames as i64 - 1) * FRAME);
+    // Item order on air.
+    let started: Vec<_> = st
+        .events
+        .iter()
+        .filter(|e| e.kind == EventKind::ClipStarted)
+        .map(|e| e.item_id.clone().unwrap())
+        .collect();
+    assert_eq!(started, vec!["a", "b", "c"]);
+}
+
+#[test]
+fn unresolvable_item_is_skipped_with_fallback_fill() {
+    let _g = serial();
+    let w = world();
+    let pool = pool();
+    let a = clip(
+        "a",
+        publish(&w.server, "a", &[&pool[0]], FLOW_BASE),
+        FLOW_BASE,
+        FLOW_BASE + 2 * SEC,
+    );
+    let c = clip(
+        "c",
+        publish(&w.server, "c", &[&pool[2]], FLOW_BASE + 300 * SEC),
+        FLOW_BASE + 300 * SEC,
+        FLOW_BASE + 302 * SEC,
+    );
+    let pl = playlist(&["a", "b", "c"], false);
+    let (src, resolver) = source(
+        &w,
+        &pl,
+        MapResolver {
+            clips: [("a", a), ("c", c)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            failing: ["b".to_string()].into(),
+            calls: Default::default(),
+        },
+        pl_cfg(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let p = Playout::start(engine_cfg(&out), src).unwrap();
+    wait_finished(&p, 60);
+    let st = p.wait();
+    assert_eq!(st.items_skipped, 1, "{st:?}");
+    assert_eq!(st.clips_completed, 2, "{st:?}");
+    assert_eq!(st.state, PlayState::Finished);
+    // 400 ms fallback = exactly 10 frames of black, on the PTS grid.
+    assert_eq!(st.fill_video_frames, 10, "{st:?}");
+    let ev = st
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::ItemSkipped)
+        .expect("skip event");
+    assert_eq!(ev.item_id.as_deref(), Some("b"));
+    assert!(ev.message.contains("not found"), "{}", ev.message);
+    assert_eq!(*resolver.calls.lock().unwrap(), vec!["a", "b", "c"]);
+    let ts = analyze_ts(&out);
+    assert_eq!(ts.video_pts.len(), 50 + 10 + 50);
+    assert_continuous(&ts);
+}
+
+#[test]
+fn playlist_loops_with_continuous_timeline() {
+    let _g = serial();
+    let w = world();
+    let pool = pool();
+    let a = clip(
+        "a",
+        publish(&w.server, "a", &[&pool[0]], FLOW_BASE),
+        FLOW_BASE,
+        FLOW_BASE + SEC,
+    );
+    let b = clip(
+        "b",
+        publish(&w.server, "b", &[&pool[1]], FLOW_BASE + 100 * SEC),
+        FLOW_BASE + 100 * SEC + 400_000_000,
+        FLOW_BASE + 101 * SEC + 600_000_000,
+    );
+    let pl = playlist(&["a", "b"], true);
+    let (src, resolver) = source(
+        &w,
+        &pl,
+        MapResolver {
+            clips: [("a", a), ("b", b)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            failing: Default::default(),
+            calls: Default::default(),
+        },
+        pl_cfg(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let p = Playout::start(engine_cfg(&out), src).unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while p.status().clips_completed < 5 {
+        assert!(Instant::now() < end, "{:?}", p.status());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    p.stop();
+    let st = p.wait();
+    assert!(
+        st.clips_started >= 5 && st.clips_failed + st.items_skipped == 0,
+        "{st:?}"
+    );
+    assert_eq!(
+        st.fill_video_frames, 0,
+        "loop points must be gapless: {st:?}"
+    );
+    let calls = resolver.calls.lock().unwrap().clone();
+    assert!(
+        calls.len() >= 5 && calls[..4] == ["a", "b", "a", "b"],
+        "{calls:?}"
+    );
+    let ts = analyze_ts(&out);
+    assert_continuous(&ts);
+    // Whole iterations are 25 + 30 frames; the cut at stop is the only partial one.
+    assert!(
+        ts.video_pts.len() >= 25 + 30 + 25 + 30 + 25,
+        "{}",
+        ts.video_pts.len()
+    );
+}

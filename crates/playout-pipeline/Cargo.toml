@@ -5,7 +5,8 @@ version.workspace = true
 
 [dependencies]
 playout-core = { path = "../playout-core" }
-tams-client = { path = "../tams-client" }
+tokio.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true

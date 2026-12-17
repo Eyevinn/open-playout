@@ -29,6 +29,14 @@ pub enum ClipError {
     FormatMismatch { uri: String, msg: String },
     #[error("cannot decode {uri}: {msg}")]
     Decode { uri: String, msg: String },
+    /// A playlist item could not be resolved to media. The engine skips the item and puts
+    /// `fallback` worth of black/silence on air instead of stopping.
+    #[error("cannot resolve item {item_id}: {msg}")]
+    Resolve {
+        item_id: String,
+        msg: String,
+        fallback: Duration,
+    },
 }
 
 /// What to play: a URI plus an optional frame-exact trim.
@@ -152,6 +160,54 @@ pub fn validate(uri: &str, info: &MediaInfo, fmt: &ProgramFormat) -> Result<(), 
     Ok(())
 }
 
+/// Checks the format a flow declares (TAMS `essence_parameters`) against the program
+/// format before the clip goes to air (ADR 0001 §11). Unknown (None) fields are skipped
+/// here; the decoded caps are checked again once data flows. Same messages as
+/// [`validate`], so operators see one kind of mismatch error.
+pub fn validate_flow_format(
+    label: &str,
+    f: &playout_core::FlowFormat,
+    fmt: &ProgramFormat,
+) -> Result<(), ClipError> {
+    let mismatch = |msg: String| ClipError::FormatMismatch {
+        uri: label.to_string(),
+        msg,
+    };
+    if let (Some(w), Some(h)) = (f.width, f.height) {
+        if w != fmt.width || h != fmt.height {
+            return Err(mismatch(format!(
+                "video is {w}x{h}, program is {}x{}",
+                fmt.width, fmt.height
+            )));
+        }
+    }
+    if let Some((n, d)) = f.frame_rate {
+        if d == 0 || n as u64 * fmt.fps_den as u64 != fmt.fps_num as u64 * d as u64 {
+            return Err(mismatch(format!(
+                "video frame rate is {n}/{d}, program is {}/{}",
+                fmt.fps_num, fmt.fps_den
+            )));
+        }
+    }
+    if let Some(rate) = f.audio_sample_rate {
+        if rate != fmt.sample_rate {
+            return Err(mismatch(format!(
+                "audio is {rate} Hz, program is {} Hz",
+                fmt.sample_rate
+            )));
+        }
+    }
+    if let Some(ch) = f.audio_channels {
+        if ch != fmt.channels {
+            return Err(mismatch(format!(
+                "audio is {ch}ch, program is {}ch",
+                fmt.channels
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Decoded-buffer queue capacities.
 #[derive(Debug, Clone, Copy)]
 pub struct QueueSizes {
@@ -176,9 +232,11 @@ pub struct ClipDecoder {
     pub video: Option<Arc<BoundedQueue<gst::Buffer>>>,
     /// Present when the clip has audio.
     pub audio: Option<Arc<BoundedQueue<gst::Buffer>>>,
-    pipeline: gst::Pipeline,
+    /// None for segment clips, which run their own decode threads (see `segment.rs`).
+    pipeline: Option<gst::Pipeline>,
     error: Arc<Mutex<Option<String>>>,
     stopped: AtomicBool,
+    on_stop: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 fn mk(factory: &str) -> Result<gst::Element, ClipError> {
@@ -290,18 +348,20 @@ impl ClipDecoder {
             info,
             video: video_q,
             audio: audio_q,
-            pipeline,
+            pipeline: Some(pipeline),
             error,
             stopped: AtomicBool::new(false),
+            on_stop: None,
         };
+        let pipeline = this.pipeline.as_ref().unwrap();
 
         // Preroll.
-        if this.pipeline.set_state(gst::State::Paused).is_err() {
+        if pipeline.set_state(gst::State::Paused).is_err() {
             return Err(derr(
                 this.bus_error().unwrap_or_else(|| "cannot pause".into()),
             ));
         }
-        let (res, _, _) = this.pipeline.state(gst::ClockTime::from_seconds(15));
+        let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(15));
         if res.is_err() {
             return Err(derr(
                 this.bus_error()
@@ -311,7 +371,7 @@ impl ClipDecoder {
         if spec.trim_start.is_some() || spec.duration.is_some() {
             let start = spec.trim_start.unwrap_or(gst::ClockTime::ZERO);
             let stop = spec.duration.map(|d| start + d);
-            this.pipeline
+            pipeline
                 .seek(
                     1.0,
                     gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
@@ -325,14 +385,14 @@ impl ClipDecoder {
                     stop,
                 )
                 .map_err(|e| derr(format!("trim seek failed: {e}")))?;
-            let (res, _, _) = this.pipeline.state(gst::ClockTime::from_seconds(15));
+            let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(15));
             if res.is_err() {
                 return Err(derr(
                     this.bus_error().unwrap_or_else(|| "seek failed".into()),
                 ));
             }
         }
-        if this.pipeline.set_state(gst::State::Playing).is_err() {
+        if pipeline.set_state(gst::State::Playing).is_err() {
             return Err(derr(
                 this.bus_error().unwrap_or_else(|| "cannot play".into()),
             ));
@@ -340,8 +400,29 @@ impl ClipDecoder {
         Ok(this)
     }
 
+    /// Wraps queues fed by external decode threads (segment clips).
+    pub(crate) fn external(
+        spec: ClipSpec,
+        info: MediaInfo,
+        video: Option<Arc<BoundedQueue<gst::Buffer>>>,
+        audio: Option<Arc<BoundedQueue<gst::Buffer>>>,
+        error: Arc<Mutex<Option<String>>>,
+        on_stop: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            spec,
+            info,
+            video,
+            audio,
+            pipeline: None,
+            error,
+            stopped: AtomicBool::new(false),
+            on_stop: Some(on_stop),
+        }
+    }
+
     fn bus_error(&self) -> Option<String> {
-        let bus = self.pipeline.bus()?;
+        let bus = self.pipeline.as_ref()?.bus()?;
         while let Some(m) = bus.pop() {
             if let gst::MessageView::Error(e) = m.view() {
                 return Some(format!("{} ({})", e.error(), e.debug().unwrap_or_default()));
@@ -395,7 +476,12 @@ impl ClipDecoder {
         if let Some(q) = &self.audio {
             q.abort();
         }
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(p) = &self.pipeline {
+            let _ = p.set_state(gst::State::Null);
+        }
+        if let Some(f) = &self.on_stop {
+            f();
+        }
     }
 }
 
@@ -406,7 +492,7 @@ impl Drop for ClipDecoder {
 }
 
 #[derive(Clone, Copy)]
-enum SinkCheck {
+pub(crate) enum SinkCheck {
     Video(ProgramFormat),
     Audio(ProgramFormat),
 }
@@ -451,7 +537,7 @@ fn make_sink(
 }
 
 /// Verifies the actually decoded caps (defence in depth next to the probe).
-fn check_caps(caps: &gst::CapsRef, check: SinkCheck) -> Option<String> {
+pub(crate) fn check_caps(caps: &gst::CapsRef, check: SinkCheck) -> Option<String> {
     let s = caps.structure(0)?;
     match check {
         SinkCheck::Video(f) => {

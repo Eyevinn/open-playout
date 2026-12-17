@@ -19,7 +19,7 @@
 use crate::clip::{ClipDecoder, ClipError, ClipSpec, QueueSizes};
 use crate::format::{ProgramFormat, AUDIO_CHUNK_SAMPLES};
 use crate::program::{ProgramConfig, ProgramPipeline};
-use crate::status::{CurrentItem, PlayState, PlayoutStatus, StatusHandle};
+use crate::status::{CurrentItem, EventKind, PlayState, PlayoutStatus, StatusHandle};
 use anyhow::Result;
 use gstreamer as gst;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +30,53 @@ use std::time::{Duration, Instant};
 /// clock, so a clip that is about to deliver is not pre-empted by fill.
 const FILL_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 
-/// Supplies clips in play order. M1 has [`SingleFile`]; the clip sequence of M2 plugs in
-/// here without engine changes.
+/// Everything a clip opener needs; handed to [`ClipOpen::open`] on the clip-open thread.
+pub struct OpenCtx {
+    pub format: ProgramFormat,
+    pub queues: QueueSizes,
+    /// For clip implementations that report fill / retries / failed segments.
+    pub status: StatusHandle,
+}
+
+/// Deferred clip construction; runs on a worker thread so it may block (resolve, fetch,
+/// pre-roll) without delaying the on-air clip.
+pub type OpenFn = Box<dyn FnOnce(&OpenCtx) -> Result<ClipDecoder, ClipError> + Send>;
+
+pub struct ClipOpen {
+    /// Human readable label for logs / status (never a URL with credentials).
+    pub label: String,
+    pub item_id: Option<String>,
+    /// Index in the playlist, if any.
+    pub index: Option<usize>,
+    pub open: OpenFn,
+}
+
+/// What a [`ClipSource`] hands to the engine.
+pub enum NextClip {
+    /// A file / URI clip opened with `uridecodebin3` (M1).
+    Spec(ClipSpec),
+    /// A clip built by the source itself (segment clips, lazily resolved playlist items).
+    Open(ClipOpen),
+}
+
+impl From<ClipSpec> for NextClip {
+    fn from(s: ClipSpec) -> Self {
+        NextClip::Spec(s)
+    }
+}
+
+/// Supplies clips in play order. [`SingleFile`] (M1), [`crate::SegmentClip`] and
+/// [`crate::PlaylistSource`] (M2) implement it. `next_clip` must not block: anything slow
+/// belongs in the returned [`ClipOpen`].
 pub trait ClipSource: Send + 'static {
     /// Next clip to play, or None when the programme is over.
-    fn next_clip(&mut self) -> Option<ClipSpec>;
+    fn next_clip(&mut self) -> Option<NextClip>;
+
+    /// The engine opens the next clip at least this long before the current one ends
+    /// (the larger of this and `PlayoutConfig::preload_lead` applies).
+    fn preload_lead(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// One clip, optionally looping forever.
@@ -55,12 +97,12 @@ impl SingleFile {
 }
 
 impl ClipSource for SingleFile {
-    fn next_clip(&mut self) -> Option<ClipSpec> {
+    fn next_clip(&mut self) -> Option<NextClip> {
         if self.served && !self.looping {
             return None;
         }
         self.served = true;
-        Some(self.spec.clone())
+        Some(self.spec.clone().into())
     }
 }
 
@@ -174,8 +216,17 @@ enum St {
     Done(gst::ClockTime),
 }
 
+/// Identity of a clip for logs and status.
+#[derive(Clone)]
+struct ClipMeta {
+    label: String,
+    item_id: Option<String>,
+    index: Option<usize>,
+}
+
 struct Active {
     dec: ClipDecoder,
+    meta: ClipMeta,
     v: St,
     a: St,
     a_buf: Vec<u8>,
@@ -196,6 +247,7 @@ enum Slot {
 
 struct Preload {
     handle: std::thread::JoinHandle<Result<ClipDecoder, ClipError>>,
+    meta: ClipMeta,
 }
 
 struct Engine {
@@ -206,6 +258,7 @@ struct Engine {
     source: Box<dyn ClipSource>,
     stop: Arc<AtomicBool>,
 
+    preload_lead: Duration,
     cur: Slot,
     next: Option<Preload>,
     source_exhausted: bool,
@@ -231,7 +284,11 @@ impl Engine {
         stop: Arc<AtomicBool>,
     ) -> Self {
         let fmt = cfg.program.format;
+        let preload_lead = cfg
+            .preload_lead
+            .max(source.preload_lead().unwrap_or_default());
         Self {
+            preload_lead,
             fmt,
             black: fmt.black_frame(),
             silence: fmt.silence_chunk(),
@@ -329,8 +386,8 @@ impl Engine {
         // Surface decoder errors of the on-air clip.
         if let Slot::Clip(c) = &self.cur {
             if let Some(e) = c.dec.poll_error() {
-                let now = self.program.running_time().unwrap_or_default();
-                self.fail_clip(&c.dec.spec.uri.clone(), e, now);
+                let meta = c.meta.clone();
+                self.fail_clip(&meta, e, None, false);
             }
         }
         self.adopt_next();
@@ -343,15 +400,38 @@ impl Engine {
         if self.next.is_none() && !self.source_exhausted && self.preload_due() {
             match self.source.next_clip() {
                 None => self.source_exhausted = true,
-                Some(spec) => {
-                    tracing::info!(uri = %spec.uri, "preloading clip");
-                    let fmt = self.fmt;
-                    let sizes = self.cfg.queues;
+                Some(next) => {
+                    let (meta, open): (ClipMeta, OpenFn) = match next {
+                        NextClip::Spec(spec) => (
+                            ClipMeta {
+                                label: spec.uri.clone(),
+                                item_id: None,
+                                index: None,
+                            },
+                            Box::new(move |c: &OpenCtx| {
+                                ClipDecoder::open(spec, &c.format, c.queues)
+                            }),
+                        ),
+                        NextClip::Open(o) => (
+                            ClipMeta {
+                                label: o.label,
+                                item_id: o.item_id,
+                                index: o.index,
+                            },
+                            o.open,
+                        ),
+                    };
+                    tracing::info!(clip = %meta.label, "preloading clip");
+                    let ctx = OpenCtx {
+                        format: self.fmt,
+                        queues: self.cfg.queues,
+                        status: self.status.clone(),
+                    };
                     let handle = std::thread::Builder::new()
                         .name("clip-open".into())
-                        .spawn(move || ClipDecoder::open(spec, &fmt, sizes))
+                        .spawn(move || open(&ctx))
                         .expect("spawn clip-open");
-                    self.next = Some(Preload { handle });
+                    self.next = Some(Preload { handle, meta });
                 }
             }
         }
@@ -365,14 +445,16 @@ impl Engine {
         if self.next.as_ref().is_some_and(|p| p.handle.is_finished()) {
             let p = self.next.take().unwrap();
             match p.handle.join() {
-                Ok(Ok(dec)) => self.begin_clip(dec),
+                Ok(Ok(dec)) => self.begin_clip(dec, p.meta),
                 Ok(Err(e)) => {
-                    let now = self.program.running_time().unwrap_or_default();
-                    self.fail_clip("<clip>", e.to_string(), now);
+                    let (fallback, skipped) = match &e {
+                        ClipError::Resolve { fallback, .. } => (Some(*fallback), true),
+                        _ => (None, false),
+                    };
+                    self.fail_clip(&p.meta, e.to_string(), fallback, skipped);
                 }
                 Err(_) => {
-                    let now = self.program.running_time().unwrap_or_default();
-                    self.fail_clip("<clip>", "clip open thread panicked".into(), now);
+                    self.fail_clip(&p.meta, "clip open thread panicked".into(), None, false);
                 }
             }
         }
@@ -389,7 +471,7 @@ impl Engine {
                     Some(d) => {
                         let pos = self.fmt.video_pts(c.frames_out);
                         d.saturating_sub(pos)
-                            <= gst::ClockTime::from_nseconds(self.cfg.preload_lead.as_nanos() as u64)
+                            <= gst::ClockTime::from_nseconds(self.preload_lead.as_nanos() as u64)
                     }
                     None => false,
                 }
@@ -397,10 +479,10 @@ impl Engine {
         }
     }
 
-    fn begin_clip(&mut self, dec: ClipDecoder) {
+    fn begin_clip(&mut self, dec: ClipDecoder, meta: ClipMeta) {
         self.sequence += 1;
         let sequence = self.sequence;
-        tracing::info!(uri = %dec.spec.uri, sequence, "clip on air");
+        tracing::info!(clip = %meta.label, sequence, "clip on air");
         let v = if dec.video.is_some() {
             St::Live
         } else {
@@ -412,9 +494,16 @@ impl Engine {
             St::Silent
         };
         let duration = dec.duration();
-        let uri = dec.spec.uri.clone();
+        let uri = meta.label.clone();
+        let (item_id, playlist_index) = (meta.item_id.clone(), meta.index);
+        self.status.push_event(
+            EventKind::ClipStarted,
+            item_id.clone(),
+            format!("{uri} on air"),
+        );
         self.cur = Slot::Clip(Box::new(Active {
             dec,
+            meta,
             v,
             a,
             a_buf: Vec::new(),
@@ -426,6 +515,8 @@ impl Engine {
             s.clips_started += 1;
             s.current = Some(CurrentItem {
                 uri,
+                item_id,
+                playlist_index,
                 sequence,
                 position: gst::ClockTime::ZERO,
                 duration,
@@ -433,15 +524,49 @@ impl Engine {
         });
     }
 
-    fn fail_clip(&mut self, uri: &str, err: String, now: gst::ClockTime) {
-        tracing::error!(uri, error = %err, "clip failed; filling with black and silence");
-        let until = now + gst::ClockTime::from_nseconds(self.cfg.failure_fill.as_nanos() as u64);
+    /// The clip cannot be played: cover its slot with black/silence for `fallback`
+    /// (default `failure_fill`) on the program PTS grid, and carry on with the next one.
+    fn fail_clip(
+        &mut self,
+        meta: &ClipMeta,
+        err: String,
+        fallback: Option<Duration>,
+        skipped: bool,
+    ) {
+        let label = &meta.label;
+        if skipped {
+            tracing::error!(clip = %label, error = %err, "playlist item skipped; filling with black and silence");
+        } else {
+            tracing::error!(clip = %label, error = %err, "clip failed; filling with black and silence");
+        }
+        let fill = fallback.unwrap_or(self.cfg.failure_fill);
+        // Measured from the next free slot of the grid, so the fill is a whole number of
+        // frames starting exactly where the failed clip would have begun.
+        let base = if self.started {
+            self.fmt.video_pts(self.v_n)
+        } else {
+            self.program.running_time().unwrap_or_default()
+        };
+        let until = base + gst::ClockTime::from_nseconds(fill.as_nanos() as u64);
         self.cur = Slot::Failed { until };
         self.status.update(|s| {
-            s.clips_failed += 1;
-            s.last_error = Some(format!("{uri}: {err}"));
+            if skipped {
+                s.items_skipped += 1;
+            } else {
+                s.clips_failed += 1;
+            }
+            s.last_error = Some(format!("{label}: {err}"));
             s.current = None;
         });
+        self.status.push_event(
+            if skipped {
+                EventKind::ItemSkipped
+            } else {
+                EventKind::ClipFailed
+            },
+            meta.item_id.clone(),
+            err,
+        );
     }
 
     fn complete_if_done(&mut self) {
@@ -510,6 +635,11 @@ impl Engine {
 
     /// Bookkeeping after a slot: clip completion, hand-over to the preloaded next clip.
     fn advance(&mut self) {
+        if let Slot::Failed { until } = self.cur {
+            if self.fmt.video_pts(self.v_n) >= until {
+                self.cur = Slot::None;
+            }
+        }
         self.complete_if_done();
         self.adopt_next();
         self.check_ready();
@@ -530,13 +660,12 @@ impl Engine {
                 if ok(&c.dec.video, min_video) && ok(&c.dec.audio, min_audio) {
                     c.ready = true;
                 } else if c.began.elapsed() > self.cfg.clip_start_timeout {
-                    timed_out = Some(c.dec.spec.uri.clone());
+                    timed_out = Some(c.meta.clone());
                 }
             }
         }
-        if let Some(uri) = timed_out {
-            let now = self.program.running_time().unwrap_or_default();
-            self.fail_clip(&uri, "no data within start timeout".into(), now);
+        if let Some(meta) = timed_out {
+            self.fail_clip(&meta, "no data within start timeout".into(), None, false);
         }
     }
 

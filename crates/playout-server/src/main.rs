@@ -1,13 +1,20 @@
 //! playout-server: CLI entry point. Milestone 1 provides the `play` subcommand.
 
+mod resolver;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use playout_core::Playlist;
 use playout_pipeline::{
     ClipSpec, Output, Playout, PlayoutConfig, ProgramConfig, ProgramFormat, SingleFile, SrtConfig,
 };
+use playout_pipeline::{PlaylistConfig, PlaylistSource};
+use resolver::{TamsAuthConfig, TamsResolver};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
+use tams_client::{AuthHeader, AuthMode};
 
 #[derive(Parser)]
 #[command(name = "playout-server", version, about = "Open Playout server")]
@@ -39,6 +46,46 @@ enum Command {
         /// Audio bitrate in kbit/s.
         #[arg(long, default_value_t = 128)]
         audio_bitrate: u32,
+    },
+    /// Play a playlist of TAMS references in sequence as continuous MPEG-TS over SRT (caller mode).
+    Run {
+        /// Playlist JSON (see examples/playlist.json).
+        #[arg(long)]
+        playlist: PathBuf,
+        /// SRT destination, caller mode only.
+        #[arg(long, env = "PLAYOUT_SRT_URI", hide_env_values = true)]
+        srt_uri: String,
+        /// Program format WIDTHxHEIGHT@FPS (audio is 48 kHz stereo).
+        #[arg(long, default_value = "1280x720@25")]
+        format: ProgramFormat,
+        #[arg(long, default_value_t = 4000)]
+        video_bitrate: u32,
+        #[arg(long, default_value_t = 128)]
+        audio_bitrate: u32,
+        /// Resolve and pre-roll the next item this many seconds before the current ends.
+        #[arg(long, default_value_t = 10)]
+        resolve_ahead: u64,
+        /// Seconds of black/silence for an item that cannot be resolved.
+        #[arg(long, default_value_t = 2)]
+        skip_fallback: u64,
+        /// TAMS auth mode: static, osc or none. Unset/none = no authentication.
+        #[arg(long, env = "TAMS_AUTH_MODE")]
+        tams_auth_mode: Option<String>,
+        /// Static bearer token for the TAMS gateway.
+        #[arg(long, env = "TAMS_API_TOKEN", hide_env_values = true)]
+        tams_api_token: Option<String>,
+        /// OSC personal access token (exchanged for a short-lived SAT).
+        #[arg(long, env = "OSC_ACCESS_TOKEN", hide_env_values = true)]
+        osc_access_token: Option<String>,
+        /// Override the OSC token service URL (tests).
+        #[arg(long, env = "TAMS_OSC_TOKEN_URL")]
+        osc_token_url: Option<String>,
+        /// Header carrying the token: authorization, xjwt or both.
+        #[arg(long, env = "TAMS_AUTH_HEADER")]
+        tams_auth_header: Option<String>,
+        /// Extra TAMS origins a SAT may be sent to (comma separated; tests/private gateways).
+        #[arg(long, env = "TAMS_ALLOW_GATEWAYS", value_delimiter = ',')]
+        allow_gateway: Vec<String>,
     },
 }
 
@@ -92,46 +139,119 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Playout::start(PlayoutConfig::new(program), SingleFile::new(spec, looping))
                     .context("starting playout")?;
 
-            let status = playout.status_handle();
-            let ctrl_c = tokio::signal::ctrl_c();
-            tokio::pin!(ctrl_c);
-            let mut tick = tokio::time::interval(Duration::from_millis(200));
-            let mut last_log = std::time::Instant::now();
-            loop {
-                tokio::select! {
-                    _ = &mut ctrl_c => {
-                        tracing::info!("Ctrl-C: draining and shutting down");
-                        playout.stop();
-                        break;
-                    }
-                    _ = tick.tick() => {
-                        if playout.is_finished() { break; }
-                        if last_log.elapsed() >= Duration::from_secs(10) {
-                            last_log = std::time::Instant::now();
-                            let s = status.snapshot();
-                            tracing::info!(
-                                state = ?s.state, output = ?s.output,
-                                item = s.current.as_ref().map(|c| c.uri.as_str()).unwrap_or("-"),
-                                position = %s.current.as_ref().map(|c| c.position).unwrap_or_default(),
-                                fill_frames = s.fill_video_frames, underflows = s.underflows,
-                                "status"
-                            );
-                        }
-                    }
-                }
+            drive(playout).await
+        }
+        Command::Run {
+            playlist,
+            srt_uri,
+            format,
+            video_bitrate,
+            audio_bitrate,
+            resolve_ahead,
+            skip_fallback,
+            tams_auth_mode,
+            tams_api_token,
+            osc_access_token,
+            osc_token_url,
+            tams_auth_header,
+            allow_gateway,
+        } => {
+            if video_bitrate == 0 || audio_bitrate == 0 {
+                bail!("bitrates must be > 0");
             }
-            let final_status = tokio::task::spawn_blocking(move || playout.wait()).await?;
-            tracing::info!(
-                completed = final_status.clips_completed,
-                failed = final_status.clips_failed,
-                fill_frames = final_status.fill_video_frames,
-                "playout finished"
+            playout_pipeline::init()?;
+            let srt = SrtConfig::parse(&srt_uri)?;
+            let text = std::fs::read_to_string(&playlist)
+                .with_context(|| format!("reading {}", playlist.display()))?;
+            let pl = Playlist::from_json(&text).context("invalid playlist")?;
+            let auth_header = match tams_auth_header.as_deref().map(str::to_ascii_lowercase) {
+                None => None,
+                Some(h) => Some(match h.as_str() {
+                    "authorization" => AuthHeader::Authorization,
+                    "xjwt" | "x-jwt" => AuthHeader::XJwt,
+                    "both" => AuthHeader::Both,
+                    other => bail!("unknown TAMS_AUTH_HEADER {other:?}"),
+                }),
+            };
+            let tams_auth_mode = match tams_auth_mode.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(m) if m.eq_ignore_ascii_case("none") => None,
+                Some(m) => Some(m.parse::<AuthMode>().map_err(|e| anyhow::anyhow!("{e}"))?),
+            };
+            let resolver = Arc::new(TamsResolver::new(TamsAuthConfig {
+                mode: tams_auth_mode,
+                api_token: tams_api_token,
+                osc_access_token,
+                osc_token_url,
+                auth_header,
+                allow_gateways: allow_gateway,
+            }));
+            let pcfg = PlaylistConfig {
+                resolve_ahead: Duration::from_secs(resolve_ahead),
+                skip_fallback: Duration::from_secs(skip_fallback),
+                ..Default::default()
+            };
+            let source = PlaylistSource::from_playlist(
+                resolver,
+                &pl,
+                tokio::runtime::Handle::current(),
+                pcfg,
             );
-            Ok(if final_status.clips_failed > 0 {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            })
+            let mut program = ProgramConfig::new(format, Output::Srt(srt.clone()));
+            program.video_bitrate_kbps = video_bitrate;
+            program.audio_bitrate_kbps = audio_bitrate;
+            tracing::info!(
+                output = %srt, playlist = %pl.id, revision = pl.revision, items = pl.items.len(),
+                looping = pl.loop_playlist, "starting playlist playout"
+            );
+            let playout =
+                Playout::start(PlayoutConfig::new(program), source).context("starting playout")?;
+            drive(playout).await
         }
     }
+}
+
+/// Run until the output finishes or Ctrl-C, logging status periodically.
+async fn drive(playout: Playout) -> Result<ExitCode> {
+    let status = playout.status_handle();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut last_log = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => {
+                tracing::info!("Ctrl-C: draining and shutting down");
+                playout.stop();
+                break;
+            }
+            _ = tick.tick() => {
+                if playout.is_finished() { break; }
+                if last_log.elapsed() >= Duration::from_secs(10) {
+                    last_log = std::time::Instant::now();
+                    let s = status.snapshot();
+                    tracing::info!(
+                        state = ?s.state, output = ?s.output,
+                        item = s.current.as_ref().map(|c| c.uri.as_str()).unwrap_or("-"),
+                        position = %s.current.as_ref().map(|c| c.position).unwrap_or_default(),
+                        fill_frames = s.fill_video_frames, underflows = s.underflows,
+                        "status"
+                    );
+                }
+            }
+        }
+    }
+    let final_status = tokio::task::spawn_blocking(move || playout.wait()).await?;
+    tracing::info!(
+        completed = final_status.clips_completed,
+        failed = final_status.clips_failed,
+        skipped = final_status.items_skipped,
+        fill_frames = final_status.fill_video_frames,
+        "playout finished"
+    );
+    Ok(if final_status.clips_failed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }

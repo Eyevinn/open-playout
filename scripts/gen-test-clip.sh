@@ -3,17 +3,22 @@
 # frame counter and a 440 Hz tone. Usage: gen-test-clip.sh OUT.mp4 [SECONDS=10] [FREQ_HZ=440]
 # Env overrides: WIDTH, HEIGHT (negative tests), VOLUME (sine amplitude, default 0.3 = about -11 LUFS;
 # 0.0771 gives -23 LUFS integrated, the EBU R128 target used by the quality gate).
+# PATTERN (videotestsrc pattern, default smpte; e.g. red/green/blue for distinct solid-colour clips) and
+# LABEL (large burned-in text at the top, e.g. "CLIP A 660Hz") make clips distinguishable (used by e2e-m2).
 set -euo pipefail
 out="${1:?usage: $0 OUT.mp4 [SECONDS] [FREQ_HZ]}"
 secs="${2:-10}"
 freq="${3:-440}"
+overlay=()
+[[ -n "${LABEL:-}" ]] && overlay=(! textoverlay text="$LABEL" halignment=center valignment=top font-desc="Sans Bold 56")
 W="${WIDTH:-1280}"; H="${HEIGHT:-720}"
 vframes=$((secs * 25))
 abufs=$(( secs * 48000 / 1024 ))   # 1024 samples per audio buffer
 mkdir -p "$(dirname "$out")"
 gst-launch-1.0 -q \
-  videotestsrc pattern=smpte num-buffers="$vframes" is-live=false \
+  videotestsrc pattern="${PATTERN:-smpte}" num-buffers="$vframes" is-live=false \
     ! "video/x-raw,width=$W,height=$H,framerate=25/1,format=I420" \
+    ${overlay[@]+"${overlay[@]}"} \
     ! timeoverlay time-mode=buffer-count halignment=center valignment=center font-desc="Sans Bold 72" \
     ! x264enc bitrate=3000 key-int-max=25 bframes=0 tune=zerolatency speed-preset=veryfast \
     ! "video/x-h264,profile=main" ! h264parse ! queue ! mux. \

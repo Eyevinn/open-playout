@@ -4,21 +4,35 @@
 //! * [`ProgramPipeline`]: appsrc -> x264 (CBR) + AAC -> mpegtsmux (CBR, PCR) -> srtsink.
 //! * [`ClipDecoder`]: decodes one clip, validates it against the [`ProgramFormat`].
 //! * [`Playout`]: the engine that re-stamps, fills and feeds the program; exposes status.
+//! * [`SegmentClip`] / [`PlaylistSource`]: M2 clip sources playing TAMS segments (HTTP, presigned
+//!   URLs) and a lazily resolved playlist of them.
 
 pub mod clip;
 pub mod engine;
 pub mod format;
+pub mod http;
+pub mod playlist;
 pub mod program;
 mod queue;
+pub mod segment;
 pub mod srt;
 pub mod status;
 
-pub use clip::{probe, validate, ClipDecoder, ClipError, ClipSpec, MediaInfo, QueueSizes};
-pub use engine::{ClipSource, Playout, PlayoutConfig, SingleFile};
+pub use clip::{
+    probe, validate, validate_flow_format, ClipDecoder, ClipError, ClipSpec, MediaInfo, QueueSizes,
+};
+pub use engine::{
+    ClipOpen, ClipSource, NextClip, OpenCtx, OpenFn, Playout, PlayoutConfig, SingleFile,
+};
 pub use format::ProgramFormat;
+pub use http::{redact_text, redact_url, HttpConfig};
+pub use playlist::{ClipResolver, PlaylistConfig, PlaylistSource, ResolveError};
 pub use program::{Output, ProgramConfig, ProgramPipeline};
+pub use segment::{open_clip, SegmentClip, SegmentConfig};
 pub use srt::{SrtConfig, SrtUriError};
-pub use status::{CurrentItem, OutputState, PlayState, PlayoutStatus, StatusHandle};
+pub use status::{
+    CurrentItem, EventKind, OutputState, PlayState, PlayoutStatus, StatusEvent, StatusHandle,
+};
 
 pub fn init() -> anyhow::Result<()> {
     gstreamer::init()?;

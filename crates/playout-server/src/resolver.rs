@@ -1,0 +1,90 @@
+//! `ClipResolver` backed by `tams-client`: one client per TAMS store origin, built lazily
+//! from a shared auth configuration (ADR 0001 §14).
+
+use playout_core::{PlaylistItem, ResolvedClip};
+use playout_pipeline::{ClipResolver, ResolveError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tams_client::{AuthHeader, AuthMode, Secret, TamsClient, TamsError, UnavailableKind};
+
+/// Auth settings shared by every store (secrets come from env, never from the playlist).
+#[derive(Clone, Default)]
+pub struct TamsAuthConfig {
+    /// None = no auth, otherwise static or osc.
+    pub mode: Option<AuthMode>,
+    pub api_token: Option<String>,
+    pub osc_access_token: Option<String>,
+    pub osc_token_url: Option<String>,
+    pub auth_header: Option<AuthHeader>,
+    /// Extra origins a SAT may be sent to (tests / private gateways).
+    pub allow_gateways: Vec<String>,
+}
+
+pub struct TamsResolver {
+    cfg: TamsAuthConfig,
+    clients: Mutex<HashMap<String, Arc<TamsClient>>>,
+}
+
+impl TamsResolver {
+    pub fn new(cfg: TamsAuthConfig) -> Self {
+        Self {
+            cfg,
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn client_for(&self, store: &str) -> Result<Arc<TamsClient>, ResolveError> {
+        let origin = store.trim_end_matches('/').to_string();
+        let mut map = self.clients.lock().expect("clients lock");
+        if let Some(c) = map.get(&origin) {
+            return Ok(c.clone());
+        }
+        let mut b = TamsClient::builder(origin.clone());
+        match self.cfg.mode {
+            None => b = b.no_auth(),
+            Some(AuthMode::Static) => match &self.cfg.api_token {
+                Some(t) => b = b.static_token(Secret::new(t.clone())),
+                None => b = b.no_auth(),
+            },
+            Some(AuthMode::Osc) => {
+                let pat = self.cfg.osc_access_token.clone().ok_or_else(|| {
+                    ResolveError::Other("TAMS auth mode osc needs OSC_ACCESS_TOKEN".into())
+                })?;
+                b = b.osc(Secret::new(pat));
+                if let Some(u) = &self.cfg.osc_token_url {
+                    b = b.osc_token_url(u.clone());
+                }
+            }
+        }
+        if let Some(h) = self.cfg.auth_header {
+            b = b.auth_header(h);
+        }
+        for g in &self.cfg.allow_gateways {
+            b = b.allow_gateway(g.clone());
+        }
+        let client = Arc::new(b.build().map_err(map_err)?);
+        map.insert(origin, client.clone());
+        Ok(client)
+    }
+}
+
+fn map_err(e: TamsError) -> ResolveError {
+    match &e {
+        TamsError::Gone { .. } => ResolveError::Gone(e.to_string()),
+        TamsError::NotCovered { .. } => ResolveError::NotFound(e.to_string()),
+        TamsError::Unavailable { kind, .. } => match kind {
+            UnavailableKind::Auth
+            | UnavailableKind::Network
+            | UnavailableKind::Server
+            | UnavailableKind::Protocol => ResolveError::Unavailable(e.to_string()),
+        },
+        _ => ResolveError::Other(e.to_string()),
+    }
+}
+
+impl ClipResolver for TamsResolver {
+    async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
+        let client = self.client_for(&item.tams.store)?;
+        client.resolve(item).await.map_err(map_err)
+    }
+}
