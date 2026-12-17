@@ -109,6 +109,54 @@ impl Playlist {
     }
 }
 
+/// One media object (a TS segment) of a flow, as resolved from a TAMS store.
+/// Shared contract between `tams-client` (produces) and `playout-pipeline` (consumes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaSegment {
+    pub object_id: String,
+    /// Presigned GET URLs, tried in order. Never contain credentials we own; may expire.
+    pub urls: Vec<String>,
+    /// Start of this segment on the flow timeline (TAI nanoseconds).
+    pub start_ns: i64,
+    /// End (exclusive) on the flow timeline (TAI nanoseconds).
+    pub end_ns: i64,
+    /// Offset to add to the object's own timestamps to get flow time (TAMS `ts_offset`), ns.
+    pub ts_offset_ns: i64,
+    /// Portion of the object actually used, in object time (TAMS `object_timerange`), if partial.
+    pub object_range_ns: Option<(i64, i64)>,
+}
+
+/// Properties of the flow needed to check the program format (ADR §11).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlowFormat {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub frame_rate: Option<(u32, u32)>,
+    pub video_codec: Option<String>,
+    pub container: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub audio_sample_rate: Option<u32>,
+}
+
+/// A playlist item resolved to concrete media: ordered segments plus exact trim,
+/// ready to be played. Produced by `tams-client`, consumed by `playout-pipeline`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedClip {
+    pub item_id: String,
+    pub format: FlowFormat,
+    /// Segments in presentation order covering at least [in_ns, out_ns).
+    pub segments: Vec<MediaSegment>,
+    /// Exact in/out on the flow timeline (TAI ns) requested by the playlist item.
+    pub in_ns: i64,
+    pub out_ns: i64,
+}
+
+impl ResolvedClip {
+    pub fn duration_ns(&self) -> i64 {
+        self.out_ns - self.in_ns
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
