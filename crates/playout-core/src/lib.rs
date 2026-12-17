@@ -27,17 +27,65 @@ pub struct TamsRef {
     pub timerange: String,
 }
 
+/// Where an offset is measured from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CueAnchor {
+    ItemStart,
+    ItemEnd,
+}
+
+/// SCTE-35 cue generated from the playlist (ADR 0001 §12).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Scte35Cue {
+    /// splice_insert: out-of-network (ad break start) with optional duration/auto-return.
+    SpliceOut {
+        event_id: u32,
+        anchor: CueAnchor,
+        /// Offset in milliseconds from the anchor (may be negative).
+        offset_ms: i64,
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        auto_return: bool,
+    },
+    /// splice_insert: return to network.
+    SpliceIn {
+        event_id: u32,
+        anchor: CueAnchor,
+        offset_ms: i64,
+    },
+    /// time_signal with a segmentation descriptor.
+    TimeSignal {
+        event_id: u32,
+        anchor: CueAnchor,
+        offset_ms: i64,
+        segmentation_type_id: u8,
+        #[serde(default)]
+        upid: Option<String>,
+        duration_ms: Option<u64>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlaylistItem {
     pub id: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// Hard start time (RFC 3339). If absent the item follows the previous one (ADR §11).
+    #[serde(default)]
+    pub start_time: Option<String>,
     pub tams: TamsRef,
+    #[serde(default)]
+    pub scte35: Vec<Scte35Cue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Playlist {
     pub id: String,
+    /// Monotonic revision, bumped on every change; used for If-Match concurrency (ADR §11).
+    #[serde(default)]
+    pub revision: u64,
     #[serde(default)]
     pub name: Option<String>,
     /// Restart from the first item after the last one.
@@ -70,5 +118,7 @@ mod tests {
         let s = include_str!("../../../examples/playlist.json");
         let p = Playlist::from_json(s).unwrap();
         assert_eq!(p.items.len(), 2);
+        assert_eq!(p.revision, 1);
+        assert_eq!(p.items[0].scte35.len(), 2);
     }
 }

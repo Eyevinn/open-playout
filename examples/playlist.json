@@ -1,11 +1,16 @@
 {
   "id": "evening-1",
+  "revision": 1,
   "name": "Example evening block",
   "loop": false,
   "items": [
     {
       "id": "item-1",
       "title": "Opening",
+      "scte35": [
+        { "type": "splice_out", "event_id": 1001, "anchor": "item_end", "offset_ms": -5000, "duration_ms": 120000, "auto_return": true },
+        { "type": "splice_in", "event_id": 1001, "anchor": "item_end", "offset_ms": 0 }
+      ],
       "tams": {
         "store": "https://tams.example.com",
         "flow_id": "11111111-1111-4111-8111-111111111111",
