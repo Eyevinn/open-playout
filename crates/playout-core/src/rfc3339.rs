@@ -22,6 +22,10 @@ fn num(s: &str) -> Option<i64> {
 /// Returns `None` for anything malformed or out of range. Leap seconds (`:60`) are rejected.
 pub fn parse_unix_ns(s: &str) -> Option<i64> {
     let s = s.trim();
+    // Everything below slices by byte offsets: non-ASCII input would panic on a char boundary.
+    if !s.is_ascii() {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't') {
         return None;
@@ -92,6 +96,20 @@ pub fn parse_unix_ns(s: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_ascii_input_is_rejected_not_a_panic() {
+        // multi-byte characters straddling every slice boundary used by the parser
+        for t in [
+            "2026-12-17T10:00:00é+01:00",
+            "é026-12-17T10:00:00Z",
+            "2026-12-17T10:00:0\u{1F600}Z",
+            "2026-12-1\u{1F600}T10:00:00Z",
+            "2026-12-17T10:00:00.\u{e9}\u{e9}Z",
+        ] {
+            assert_eq!(parse_unix_ns(t), None, "{t}");
+        }
+    }
+
     use super::*;
 
     #[test]

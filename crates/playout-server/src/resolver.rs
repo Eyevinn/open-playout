@@ -54,6 +54,24 @@ impl TamsResolver {
 
     fn client_for(&self, store: &str) -> Result<Arc<TamsClient>, ResolveError> {
         let origin = store.trim_end_matches('/').to_string();
+        // With TAMS_URL set, a playlist (or a control-API edit) may only name those stores, in
+        // every auth mode: otherwise anyone who can reach the API could make this server fetch
+        // arbitrary URLs.
+        if !self.cfg.static_token_origins.is_empty() {
+            let allowed = origin_of(&origin).is_some_and(|o| {
+                self.cfg
+                    .static_token_origins
+                    .iter()
+                    .filter_map(|a| origin_of(a))
+                    .any(|a| a == o)
+            });
+            if !allowed {
+                return Err(ResolveError::Other(format!(
+                    "store {} is not in the configured TAMS_URL allow-list",
+                    tams_client::redact_url(&origin)
+                )));
+            }
+        }
         let mut map = self.clients.lock().expect("clients lock");
         if let Some(c) = map.get(&origin) {
             return Ok(c.clone());
@@ -172,5 +190,19 @@ mod tests {
         assert!(r.client_for("https://tams.example.com.evil.org").is_err());
         let none = TamsResolver::new(cfg(&[]));
         assert!(none.client_for("https://tams.example.com").is_err());
+    }
+
+    #[test]
+    fn allow_list_applies_without_auth_too() {
+        let c = TamsAuthConfig {
+            static_token_origins: vec!["https://tams.example.com".into()],
+            ..Default::default()
+        };
+        let r = TamsResolver::new(c);
+        assert!(r.client_for("https://tams.example.com").is_ok());
+        assert!(r.client_for("http://169.254.169.254").is_err());
+        // no allow-list configured: unchanged behaviour
+        let open = TamsResolver::new(TamsAuthConfig::default());
+        assert!(open.client_for("https://anything.example.org").is_ok());
     }
 }
