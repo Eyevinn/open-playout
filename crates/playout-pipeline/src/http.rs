@@ -8,6 +8,7 @@
 use playout_core::MediaSegment;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -93,8 +94,13 @@ pub fn redact_text(text: &str) -> String {
     out
 }
 
+/// Asks the resolver for fresh URLs of a segment (presigned URLs expire).
+pub type UrlRefresh = Arc<dyn Fn(&MediaSegment) -> Option<Vec<String>> + Send + Sync>;
+
 struct Attempt {
     message: String,
+    /// HTTP 401/403: typically an expired presigned URL.
+    expired: bool,
     /// Retrying the same URL will not help (4xx other than 408/429).
     permanent: bool,
 }
@@ -118,7 +124,11 @@ impl SegmentFetcher {
     }
 
     fn get_once(&self, url: &str) -> Result<Vec<u8>, Attempt> {
-        let fail = |message: String, permanent: bool| Attempt { message, permanent };
+        let fail = |message: String, permanent: bool| Attempt {
+            message,
+            expired: false,
+            permanent,
+        };
         let resp = self
             .client
             .get(url)
@@ -129,7 +139,9 @@ impl SegmentFetcher {
             let permanent = status.is_client_error()
                 && status != reqwest::StatusCode::REQUEST_TIMEOUT
                 && status != reqwest::StatusCode::TOO_MANY_REQUESTS;
-            return Err(fail(format!("HTTP {}", status.as_u16()), permanent));
+            let mut a = fail(format!("HTTP {}", status.as_u16()), permanent);
+            a.expired = matches!(status.as_u16(), 401 | 403);
+            return Err(a);
         }
         if resp
             .content_length()
@@ -163,50 +175,81 @@ impl SegmentFetcher {
     }
 
     /// Downloads a segment: URLs are tried in order; after a failed pass over all of them
-    /// the pass is repeated with exponential backoff, up to `max_rounds`.
+    /// the pass is repeated with exponential backoff, up to `max_rounds`. When every URL
+    /// failed with 401/403 (expired presigned URLs) and a `refresh` callback is given,
+    /// fresh URLs are requested once and tried the same way.
     pub fn fetch(
         &self,
         seg: &MediaSegment,
         cancel: &AtomicBool,
+        refresh: Option<&UrlRefresh>,
     ) -> (Result<Vec<u8>, FetchError>, FetchCounts) {
         let mut counts = FetchCounts::default();
-        if seg.urls.is_empty() {
+        let (res, expired) = self.fetch_urls(&seg.object_id, &seg.urls, cancel, &mut counts);
+        if res.is_ok() || !expired || cancel.load(Ordering::Acquire) {
+            return (res, counts);
+        }
+        let Some(refresh) = refresh else {
+            return (res, counts);
+        };
+        tracing::warn!(object_id = %seg.object_id, "segment URLs rejected (expired?); asking the resolver for fresh ones");
+        match refresh(seg) {
+            Some(urls) if !urls.is_empty() => {
+                counts.retries += 1;
+                let (res, _) = self.fetch_urls(&seg.object_id, &urls, cancel, &mut counts);
+                (res, counts)
+            }
+            _ => (res, counts),
+        }
+    }
+
+    /// Returns the result and whether an expiry-type rejection (401/403) was seen.
+    fn fetch_urls(
+        &self,
+        object_id: &str,
+        urls: &[String],
+        cancel: &AtomicBool,
+        counts: &mut FetchCounts,
+    ) -> (Result<Vec<u8>, FetchError>, bool) {
+        if urls.is_empty() {
             return (
                 Err(FetchError::NoUrls {
-                    object_id: seg.object_id.clone(),
+                    object_id: object_id.to_string(),
                 }),
-                counts,
+                false,
             );
         }
         let mut last = String::new();
+        let mut expired = false;
         let mut backoff = self.cfg.backoff_initial;
         for round in 0..self.cfg.max_rounds.max(1) {
             if round > 0 {
                 counts.retries += 1;
                 if !sleep_cancellable(backoff, cancel) {
-                    return (Err(FetchError::Cancelled), counts);
+                    return (Err(FetchError::Cancelled), expired);
                 }
                 backoff = (backoff * 2).min(self.cfg.backoff_max);
             }
             let mut all_permanent = true;
-            for (i, url) in seg.urls.iter().enumerate() {
+            for (i, url) in urls.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
-                    return (Err(FetchError::Cancelled), counts);
+                    return (Err(FetchError::Cancelled), expired);
                 }
                 if i > 0 {
                     counts.failovers += 1;
                 }
                 match self.get_once(url) {
-                    Ok(b) => return (Ok(b), counts),
+                    Ok(b) => return (Ok(b), false),
                     Err(a) => {
                         tracing::warn!(
-                            object_id = %seg.object_id,
+                            object_id = %object_id,
                             url = %redact_url(url),
                             round,
                             error = %a.message,
                             "segment fetch failed"
                         );
                         all_permanent &= a.permanent;
+                        expired |= a.expired;
                         last = format!("{}: {}", redact_url(url), a.message);
                     }
                 }
@@ -217,10 +260,10 @@ impl SegmentFetcher {
         }
         (
             Err(FetchError::Failed {
-                object_id: seg.object_id.clone(),
+                object_id: object_id.to_string(),
                 last,
             }),
-            counts,
+            expired,
         )
     }
 }

@@ -27,6 +27,23 @@ use uuid::Uuid;
 
 /// Largest metadata (JSON) response read from the gateway.
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+/// At most this many bytes of an error body are read (for the error message only).
+const MAX_ERROR_READ_BYTES: usize = 4 * 1024;
+
+/// Read a bounded excerpt of an error response body without buffering the whole body.
+pub(crate) async fn error_excerpt(mut resp: reqwest::Response) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < MAX_ERROR_READ_BYTES {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                let room = MAX_ERROR_READ_BYTES - buf.len();
+                buf.extend_from_slice(&c[..c.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    bounded(String::from_utf8_lossy(&buf).into_owned())
+}
 /// Default cap for [`TamsClient::fetch_object`]: a TAMS segment is seconds of media.
 pub const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -190,7 +207,7 @@ impl TamsClient {
                             continue;
                         }
                     }
-                    if matches!(st.as_u16(), 429 | 502 | 503 | 504)
+                    if matches!(st.as_u16(), 429 | 500 | 502 | 503 | 504)
                         && attempt < self.inner.opts.max_retries
                     {
                         attempt += 1;
@@ -230,7 +247,7 @@ impl TamsClient {
             return Ok(resp);
         }
         let url = redact_url(resp.url().as_str());
-        let body = bounded(resp.text().await.unwrap_or_default());
+        let body = error_excerpt(resp).await;
         Err(match st.as_u16() {
             404 => TamsError::gone(format!("{what} not found")),
             401 | 403 => TamsError::Unavailable {
@@ -259,14 +276,20 @@ impl TamsClient {
         {
             return Err(proto("response too large".into()));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
+        // Stream the body and stop as soon as the cap is exceeded: a missing or lying
+        // Content-Length (chunked encoding) must not let a hostile server exhaust memory.
+        let mut resp = resp;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             TamsError::unavailable(
                 UnavailableKind::Network,
                 format!("reading body: {}", e.without_url()),
             )
-        })?;
-        if bytes.len() > MAX_JSON_BYTES {
-            return Err(proto("response too large".into()));
+        })? {
+            if bytes.len() + chunk.len() > MAX_JSON_BYTES {
+                return Err(proto("response too large".into()));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&bytes).map_err(|e| proto(format!("invalid JSON: {e}")))
     }

@@ -15,11 +15,12 @@
 
 use crate::clip::ClipError;
 use crate::engine::{ClipOpen, ClipSource, NextClip};
-use crate::segment::{item_label, open_clip, SegmentConfig};
+use crate::http::UrlRefresh;
+use crate::segment::{item_label, open_clip_with, SegmentConfig};
 use playout_core::{Playlist, PlaylistItem, ResolvedClip};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
@@ -86,8 +87,10 @@ impl<R: ClipResolver> PlaylistSource<R> {
         handle: tokio::runtime::Handle,
         mut cfg: PlaylistConfig,
     ) -> Self {
-        // Never busy-loop on a playlist where everything fails.
-        cfg.skip_fallback = cfg.skip_fallback.max(Duration::from_millis(100));
+        // A looping playlist where everything fails must not busy-loop on the resolver.
+        if cfg.loop_playlist {
+            cfg.skip_fallback = cfg.skip_fallback.max(Duration::from_millis(100));
+        }
         Self {
             resolver,
             items,
@@ -145,7 +148,35 @@ impl<R: ClipResolver> ClipSource for PlaylistSource<R> {
                 });
                 let mut clip = resolved.map_err(|e| skip(e.to_string()))?;
                 clip.item_id = item_id.clone();
-                open_clip(&clip, ctx, &cfg.segment)
+                // Presigned URLs may expire (or have been handed out already expired):
+                // re-resolve the item, at most once per 2 s however many segments ask.
+                let fresh: Arc<std::sync::Mutex<Option<(Instant, ResolvedClip)>>> =
+                    Default::default();
+                let refresh: UrlRefresh = {
+                    let (resolver, handle, item) = (resolver.clone(), handle.clone(), item.clone());
+                    let timeout = cfg.resolve_timeout;
+                    Arc::new(move |seg| {
+                        let mut g = fresh.lock().unwrap();
+                        if g.as_ref()
+                            .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(2))
+                        {
+                            let r = handle.block_on(async {
+                                tokio::time::timeout(timeout, resolver.resolve(&item)).await
+                            });
+                            match r {
+                                Ok(Ok(c)) => *g = Some((Instant::now(), c)),
+                                _ => return None,
+                            }
+                        }
+                        g.as_ref().and_then(|(_, c)| {
+                            c.segments
+                                .iter()
+                                .find(|s| s.object_id == seg.object_id)
+                                .map(|s| s.urls.clone())
+                        })
+                    })
+                };
+                open_clip_with(&clip, ctx, &cfg.segment, Some(refresh))
             }),
         }))
     }

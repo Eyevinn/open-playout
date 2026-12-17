@@ -25,10 +25,10 @@ pub use engine::{
     ClipOpen, ClipSource, NextClip, OpenCtx, OpenFn, Playout, PlayoutConfig, SingleFile,
 };
 pub use format::ProgramFormat;
-pub use http::{redact_text, redact_url, HttpConfig};
+pub use http::{redact_text, redact_url, HttpConfig, UrlRefresh};
 pub use playlist::{ClipResolver, PlaylistConfig, PlaylistSource, ResolveError};
 pub use program::{Output, ProgramConfig, ProgramPipeline};
-pub use segment::{open_clip, SegmentClip, SegmentConfig};
+pub use segment::{open_clip, open_clip_with, scan_ts_pts, SegmentClip, SegmentConfig, TsPts};
 pub use srt::{SrtConfig, SrtUriError};
 pub use status::{
     CurrentItem, EventKind, OutputState, PlayState, PlayoutStatus, StatusEvent, StatusHandle,

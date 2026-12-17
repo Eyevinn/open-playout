@@ -24,7 +24,7 @@
 #   $E2E_SERVER_CMD run --playlist FILE --srt-uri srt://127.0.0.1:PORT?streamid=... [env below]
 #   E2E_SERVER_CMD defaults to $PLAYOUT_BIN (default target/debug/playout-server).
 #   E2E_STANDIN=1 uses tests/e2e/standin_server.py instead (harness self-test, no real server involved).
-# Environment given to the server: TAMS_URL, TAMS_AUTH_MODE (none|static|osc), TAMS_API_TOKEN (static),
+# Environment given to the server: TAMS_OSC_SERVICE_ID, TAMS_ALLOW_GATEWAYS (osc), PLAYOUT_SKIP_FALLBACK, TAMS_URL, TAMS_AUTH_MODE (none|static|osc), TAMS_API_TOKEN (static),
 #   OSC_ACCESS_TOKEN (osc) and TAMS_OSC_TOKEN_URL (osc: points the token service at the mock's /servicetoken).
 #
 # Env: E2E_OUT (default target/e2e-m2), E2E_STREAMID (e2e-m2), E2E_SRT_PARAMS (e.g. "&latency=200"), E2E_QG_ARGS,
@@ -103,9 +103,11 @@ run_scenario() {
   # 3. server
   local envs=("TAMS_URL=$ORIGIN" "TAMS_AUTH_MODE=$AUTH_MODE")
   [[ -n "$API_TOKEN" ]] && envs+=("TAMS_API_TOKEN=$API_TOKEN")
-  [[ -n "$PAT" ]] && envs+=("OSC_ACCESS_TOKEN=$PAT" "TAMS_OSC_TOKEN_URL=$TOKEN_URL")
+  [[ -n "$PAT" ]] && envs+=("OSC_ACCESS_TOKEN=$PAT" "TAMS_OSC_TOKEN_URL=$TOKEN_URL" "TAMS_OSC_SERVICE_ID=eyevinn-tams-gateway" "TAMS_ALLOW_GATEWAYS=$ORIGIN")
+  # a skipped item is not covered with fill in these scenarios (unreachable media is covered per segment)
+  envs+=("PLAYOUT_SKIP_FALLBACK=0")
   # shellcheck disable=SC2086
-  env -u TAMS_API_TOKEN -u OSC_ACCESS_TOKEN -u TAMS_OSC_TOKEN_URL "${envs[@]}" $SERVER_CMD run --playlist "$d/playlist.json" \
+  env -u TAMS_API_TOKEN -u OSC_ACCESS_TOKEN -u TAMS_OSC_TOKEN_URL -u TAMS_OSC_SERVICE_ID -u TAMS_ALLOW_GATEWAYS -u PLAYOUT_SKIP_FALLBACK "${envs[@]}" $SERVER_CMD run --playlist "$d/playlist.json" \
     --srt-uri "srt://127.0.0.1:$srt_port?streamid=$STREAMID$EXTRA" >"$d/server.log" 2>&1 &
   local spid=$!; PIDS+=("$spid")
   if [[ -n "$MIDRUN" ]]; then

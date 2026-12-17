@@ -24,6 +24,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
 enum Command {
     /// Play a local media file out as continuous MPEG-TS over SRT (caller mode).
     Play {
@@ -66,7 +67,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         resolve_ahead: u64,
         /// Seconds of black/silence for an item that cannot be resolved.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, env = "PLAYOUT_SKIP_FALLBACK", default_value_t = 2)]
         skip_fallback: u64,
         /// TAMS auth mode: static, osc or none. Unset/none = no authentication.
         #[arg(long, env = "TAMS_AUTH_MODE")]
@@ -80,9 +81,16 @@ enum Command {
         /// Override the OSC token service URL (tests).
         #[arg(long, env = "TAMS_OSC_TOKEN_URL")]
         osc_token_url: Option<String>,
+        /// OSC service id the SAT is scoped to (default: derived from the gateway host).
+        #[arg(long, env = "TAMS_OSC_SERVICE_ID")]
+        osc_service_id: Option<String>,
         /// Header carrying the token: authorization, xjwt or both.
         #[arg(long, env = "TAMS_AUTH_HEADER")]
         tams_auth_header: Option<String>,
+        /// TAMS gateway origin(s) the static token may be sent to (comma separated). The playlist
+        /// names the store, so the token is refused for any origin not listed here.
+        #[arg(long, env = "TAMS_URL", value_delimiter = ',')]
+        tams_url: Vec<String>,
         /// Extra TAMS origins a SAT may be sent to (comma separated; tests/private gateways).
         #[arg(long, env = "TAMS_ALLOW_GATEWAYS", value_delimiter = ',')]
         allow_gateway: Vec<String>,
@@ -155,6 +163,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             osc_token_url,
             tams_auth_header,
             allow_gateway,
+            tams_url,
+            osc_service_id,
         } => {
             if video_bitrate == 0 || audio_bitrate == 0 {
                 bail!("bitrates must be > 0");
@@ -183,8 +193,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 api_token: tams_api_token,
                 osc_access_token,
                 osc_token_url,
+                osc_service_id,
                 auth_header,
                 allow_gateways: allow_gateway,
+                static_token_origins: tams_url,
             }));
             let pcfg = PlaylistConfig {
                 resolve_ahead: Duration::from_secs(resolve_ahead),

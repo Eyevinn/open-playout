@@ -12,7 +12,7 @@
 //!   (PAT, serviceId) and refreshed well before expiry.
 
 use crate::error::{TamsError, UnavailableKind};
-use crate::secret::{bounded, Secret};
+use crate::secret::Secret;
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -345,7 +345,7 @@ impl OscTokenService {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = bounded(resp.text().await.unwrap_or_default());
+            let body = crate::client::error_excerpt(resp).await;
             let retryable =
                 status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408;
             return Err((

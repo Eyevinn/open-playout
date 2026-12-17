@@ -47,7 +47,7 @@ use crate::clip::{
 };
 use crate::engine::{ClipOpen, ClipSource, NextClip, OpenCtx};
 use crate::format::ProgramFormat;
-use crate::http::{redact_text, HttpConfig, SegmentFetcher};
+use crate::http::{redact_text, HttpConfig, SegmentFetcher, UrlRefresh};
 use crate::queue::BoundedQueue;
 use crate::status::{EventKind, StatusHandle};
 use gst::prelude::*;
@@ -61,8 +61,11 @@ use std::time::{Duration, Instant};
 
 /// Tolerance for timestamp rounding (90 kHz PTS, ns conversion), well below a frame.
 const TOL_NS: i64 = 1_000_000;
-/// Audio discontinuities smaller than this many samples are bridged silently (not counted).
-const AUDIO_GAP_COUNT_THRESHOLD: i64 = 32;
+/// Audio discontinuities up to this many samples (one AAC frame; ffmpeg-cut segments leave
+/// such gaps at boundaries) are bridged with silence without counting them as fill.
+const AUDIO_GAP_COUNT_THRESHOLD: i64 = 1024;
+/// A segment in which no audio/video stream shows up within this long is dead.
+const NO_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct SegmentConfig {
@@ -377,6 +380,9 @@ struct Ctl {
     error: Arc<Mutex<Option<String>>>,
     /// Number of appsink callbacks currently blocked pushing into a full queue.
     blocked: AtomicI32,
+    /// Streams found in the segment being decoded.
+    branches: AtomicI32,
+    first_segment_done: AtomicBool,
     last_activity: Mutex<Instant>,
 }
 
@@ -425,6 +431,17 @@ pub fn open_clip(
     ctx: &OpenCtx,
     cfg: &SegmentConfig,
 ) -> Result<ClipDecoder, ClipError> {
+    open_clip_with(clip, ctx, cfg, None)
+}
+
+/// As [`open_clip`], with a callback that supplies fresh URLs for a segment whose
+/// presigned URLs were rejected as expired (401/403).
+pub fn open_clip_with(
+    clip: &ResolvedClip,
+    ctx: &OpenCtx,
+    cfg: &SegmentConfig,
+    refresh: Option<UrlRefresh>,
+) -> Result<ClipDecoder, ClipError> {
     let label = item_label(&clip.item_id);
     let fmt = ctx.format;
     let derr = |msg: String| ClipError::Decode {
@@ -458,6 +475,8 @@ pub fn open_clip(
         stop: stop.clone(),
         error: error.clone(),
         blocked: AtomicI32::new(0),
+        branches: AtomicI32::new(0),
+        first_segment_done: AtomicBool::new(false),
         last_activity: Mutex::new(Instant::now()),
     });
     let v = Arc::new(Mutex::new(VideoOut {
@@ -491,7 +510,7 @@ pub fn open_clip(
         let status = ctx.status.clone();
         std::thread::Builder::new()
             .name("segment-fetch".into())
-            .spawn(move || fetch_loop(segs, http, stop, status, tx))
+            .spawn(move || fetch_loop(segs, http, stop, status, refresh, tx))
             .map_err(|e| derr(e.to_string()))?;
     }
     // Decode thread.
@@ -571,7 +590,9 @@ pub fn open_clip(
         }
         let v_ok = vq.len() >= want_v || vq.is_closed();
         let a_ok = aq.len() >= want_a || aq.is_closed();
-        if v_ok && a_ok {
+        // Short clips / segments may never reach the thresholds: the first segment being
+        // fully processed is enough to take the clip on air.
+        if (v_ok && a_ok) || ctl.first_segment_done.load(Ordering::Acquire) {
             return Ok(dec);
         }
         if began.elapsed() > cfg.preroll_timeout {
@@ -586,6 +607,7 @@ fn fetch_loop(
     http: HttpConfig,
     stop: Arc<AtomicBool>,
     status: StatusHandle,
+    refresh: Option<UrlRefresh>,
     tx: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 ) {
     // The blocking client is created and dropped on this plain thread.
@@ -596,7 +618,7 @@ fn fetch_loop(
         }
         let res = match &fetcher {
             Ok(f) => {
-                let (res, counts) = f.fetch(seg, &stop);
+                let (res, counts) = f.fetch(seg, &stop, refresh.as_ref());
                 if counts.retries + counts.failovers > 0 {
                     status.update(|s| {
                         s.segment_retries += counts.retries;
@@ -644,6 +666,7 @@ fn decode_loop(
         if ctl.stop.load(Ordering::Acquire) || ctl.fatal().is_some() {
             return;
         }
+        ctl.first_segment_done.store(true, Ordering::Release);
         match outcome {
             Ok(()) => {
                 // A segment that delivered fewer frames than its span: fill the tail.
@@ -695,6 +718,66 @@ fn decode_loop(
 }
 
 // ---------------------------------------------------------------------------------
+// Container timestamps
+// ---------------------------------------------------------------------------------
+
+/// Smallest PES PTS (ns, container time) of the video and audio streams of an MPEG-TS
+/// object, read straight from the packets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TsPts {
+    pub video_min: Option<i64>,
+    pub audio_min: Option<i64>,
+}
+
+/// Scans MPEG-TS packets for PES headers and returns the lowest video / audio PTS.
+///
+/// GStreamer's `tsdemux` does not output the container PTS: it rebases timestamps (on the
+/// PCR), so with ffmpeg-made segments (PCR runs 0.7 s behind the PTS, segments cut from
+/// a longer stream) decoded timestamps differ from the object timestamps that TAMS
+/// `ts_offset` / `object_timerange` refer to. The first buffer of each stream is therefore
+/// re-anchored to the container PTS found here.
+pub fn scan_ts_pts(data: &[u8]) -> TsPts {
+    let mut out = TsPts::default();
+    // Resynchronise on the first 0x47 that is followed by another one 188 bytes later.
+    let Some(start) = (0..data.len().min(188 * 4))
+        .find(|&i| data[i] == 0x47 && data.get(i + 188).is_none_or(|b| *b == 0x47))
+    else {
+        return out;
+    };
+    for pkt in data[start..].chunks_exact(188) {
+        if pkt[0] != 0x47 || pkt[1] & 0x40 == 0 {
+            continue; // not a payload unit start
+        }
+        let afc = (pkt[3] >> 4) & 3;
+        let mut off = 4;
+        if afc & 2 != 0 {
+            off += 1 + pkt[4] as usize;
+        }
+        if afc & 1 == 0 || off + 14 > 188 {
+            continue;
+        }
+        let pes = &pkt[off..];
+        if pes[0] != 0 || pes[1] != 0 || pes[2] != 1 || pes[7] & 0x80 == 0 {
+            continue;
+        }
+        let b = &pes[9..14];
+        let pts = ((b[0] as i64 >> 1) & 7) << 30
+            | (b[1] as i64) << 22
+            | ((b[2] as i64) >> 1) << 15
+            | (b[3] as i64) << 7
+            | (b[4] as i64) >> 1;
+        let ns = pts * 100_000 / 9;
+        let slot = match pes[3] {
+            0xE0..=0xEF => &mut out.video_min,
+            0xC0..=0xDF => &mut out.audio_min,
+            _ => continue,
+        };
+        *slot = Some(slot.map_or(ns, |m| m.min(ns)));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------
 // One segment
 // ---------------------------------------------------------------------------------
 
@@ -717,6 +800,8 @@ fn decode_segment(
     v.lock().unwrap().seg_frames = 0;
     a.lock().unwrap().seg_samples = 0;
     ctl.touch();
+    let raw = scan_ts_pts(&bytes);
+    ctl.branches.store(0, Ordering::Release);
 
     let pipeline = gst::Pipeline::new();
     let src = mk("appsrc")?;
@@ -753,7 +838,7 @@ fn decode_segment(
                 &pipeline,
                 pad,
                 fmt,
-                ts_offset,
+                (ts_offset, raw.video_min),
                 range,
                 v2.clone(),
                 ctl2.clone(),
@@ -763,7 +848,7 @@ fn decode_segment(
                 &pipeline,
                 pad,
                 fmt,
-                ts_offset,
+                (ts_offset, raw.audio_min),
                 range,
                 a2.clone(),
                 ctl2.clone(),
@@ -812,10 +897,20 @@ fn decode_segment(
                     _ => {}
                 }
             }
+            // Fail fast when the data holds no stream at all (not MPEG-TS, empty).
+            let limit = if ctl.branches.load(Ordering::Acquire) == 0 {
+                job.stall.min(NO_STREAM_TIMEOUT)
+            } else {
+                job.stall
+            };
             if ctl.blocked.load(Ordering::Acquire) == 0
-                && ctl.last_activity.lock().unwrap().elapsed() > job.stall
+                && ctl.last_activity.lock().unwrap().elapsed() > limit
             {
-                return Err("decoder made no progress".into());
+                return Err(if limit == NO_STREAM_TIMEOUT {
+                    "no media stream found in segment".into()
+                } else {
+                    "decoder made no progress".into()
+                });
             }
         }
     })();
@@ -837,7 +932,7 @@ fn add_video_branch(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     fmt: ProgramFormat,
-    ts_offset: i64,
+    (ts_offset, raw_min): (i64, Option<i64>),
     range: Option<(i64, i64)>,
     out: Arc<Mutex<VideoOut>>,
     ctl: Arc<Ctl>,
@@ -854,6 +949,7 @@ fn add_video_branch(
     let frame_ns = fmt.frame_duration().nseconds() as i64;
     let mut checked = false;
     let mut last_ts: Option<i64> = None;
+    let mut delta: Option<i64> = None;
     let label = out.lock().unwrap().label.clone();
     let ctl_cb = ctl.clone();
     sink.set_callbacks(
@@ -877,7 +973,11 @@ fn add_video_branch(
                 let Some(buf) = sample.buffer_owned() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let pts = buf.pts().map(|p| p.nseconds() as i64);
+                let mut pts = buf.pts().map(|p| p.nseconds() as i64);
+                if let (Some(p), Some(raw)) = (pts, raw_min) {
+                    // First (lowest) frame defines the shift to container time.
+                    pts = Some(p + *delta.get_or_insert(raw - p));
+                }
                 if let (Some(p), Some((r0, r1))) = (pts, range) {
                     if p + TOL_NS < r0 || p + TOL_NS >= r1 {
                         return Ok(gst::FlowSuccess::Ok);
@@ -897,14 +997,14 @@ fn add_video_branch(
             })
             .build(),
     );
-    link_branch(pipeline, pad, &[&conv, &caps, sink.upcast_ref()])
+    link_branch(&ctl, pipeline, pad, &[&conv, &caps, sink.upcast_ref()])
 }
 
 fn add_audio_branch(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     fmt: ProgramFormat,
-    ts_offset: i64,
+    (ts_offset, raw_min): (i64, Option<i64>),
     range: Option<(i64, i64)>,
     out: Arc<Mutex<AudioOut>>,
     ctl: Arc<Ctl>,
@@ -920,6 +1020,7 @@ fn add_audio_branch(
     );
     let sink = gst_app::AppSink::builder().sync(false).build();
     let mut checked = false;
+    let mut delta: Option<i64> = None;
     let label = out.lock().unwrap().label.clone();
     let tl = out.lock().unwrap().tl;
     // Object range expressed as clip-relative sample limits.
@@ -946,7 +1047,11 @@ fn add_audio_branch(
                 let Some(buf) = sample.buffer() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let ts = buf.pts().map(|p| p.nseconds() as i64 + ts_offset);
+                let ts = buf.pts().map(|p| {
+                    let p = p.nseconds() as i64;
+                    let d = raw_min.map_or(0, |raw| *delta.get_or_insert(raw - p));
+                    p + d + ts_offset
+                });
                 let Ok(map) = buf.map_readable() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
@@ -959,15 +1064,17 @@ fn add_audio_branch(
             })
             .build(),
     );
-    link_branch(pipeline, pad, &[&conv, &caps, sink.upcast_ref()])
+    link_branch(&ctl, pipeline, pad, &[&conv, &caps, sink.upcast_ref()])
 }
 
 fn link_branch(
+    ctl: &Ctl,
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     chain: &[&gst::Element],
 ) -> Result<(), String> {
     pipeline.add_many(chain).map_err(|e| e.to_string())?;
+    ctl.branches.fetch_add(1, Ordering::AcqRel);
     gst::Element::link_many(chain).map_err(|e| e.to_string())?;
     for e in chain {
         e.sync_state_with_parent().map_err(|e| e.to_string())?;

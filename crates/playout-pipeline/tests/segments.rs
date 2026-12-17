@@ -221,8 +221,10 @@ fn gen_segment(dir: &Path, name: &str, pattern: &str, base_ns: i64) -> Seg {
         .unwrap();
     run_to_eos(&p);
     let bytes = std::fs::read(&path).unwrap();
-    let (first_pts, frames) = reference_decode(&path);
+    let (_, frames) = reference_decode(&path);
     assert_eq!(frames.len(), 50, "reference decode of {name}");
+    // Container PTS (what TAMS ts_offset refers to), not GStreamer's rebased PTS.
+    let first_pts = scan_ts_pts(&bytes).video_min.unwrap();
     Seg {
         bytes: Arc::new(bytes),
         first_pts,
@@ -951,4 +953,187 @@ fn playlist_loops_with_continuous_timeline() {
         "{}",
         ts.video_pts.len()
     );
+}
+
+// ---------------------------------------------------------------------------------
+// ffmpeg-made segments (as the QA mock TAMS serves them)
+// ---------------------------------------------------------------------------------
+
+/// Makes `n` 2 s MPEG-TS segments the way tests/mock_tams/segmenter.py does:
+/// `ffmpeg -c copy -f segment -segment_format mpegts -reset_timestamps 0` of an H.264/AAC
+/// clip, so segment k carries the clip's own PTS (about 1.4 s + 2k s) and PCR.
+/// Returns None when ffmpeg is not installed.
+fn ffmpeg_segments(dir: &Path, n: usize) -> Option<Vec<Seg>> {
+    init();
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        eprintln!("ffmpeg not installed: skipping");
+        return None;
+    }
+    let clip = dir.join("clip.mkv");
+    let secs = 2 * n as u32;
+    let desc = format!(
+        "videotestsrc num-buffers={} pattern=ball ! video/x-raw,width=1280,height=720,framerate=25/1,format=I420 \
+         ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=25 bframes=0 bitrate=3000 \
+         ! video/x-h264,profile=main ! h264parse ! mux. \
+         audiotestsrc num-buffers={} samplesperbuffer=1024 ! audio/x-raw,rate=48000,channels=2 \
+         ! audioconvert ! avenc_aac bitrate=128000 ! aacparse ! mux. \
+         mp4mux name=mux ! filesink location={}",
+        secs * 25,
+        secs * 48000 / 1024,
+        clip.display()
+    );
+    let p = gst::parse::launch(&desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    run_to_eos(&p);
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&clip)
+        .args([
+            "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "segment",
+        ])
+        .args(["-segment_time", "2", "-segment_format", "mpegts"])
+        .args(["-segment_list_type", "flat", "-reset_timestamps", "0"])
+        .arg(dir.join("seg_%04d.ts"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg segmenting failed");
+    Some(
+        (0..n)
+            .map(|i| {
+                let path = dir.join(format!("seg_{i:04}.ts"));
+                let (_, frames) = reference_decode(&path);
+                let bytes = std::fs::read(&path).unwrap();
+                Seg {
+                    first_pts: scan_ts_pts(&bytes).video_min.unwrap(),
+                    bytes: Arc::new(bytes),
+                    frames,
+                }
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn ffmpeg_segmented_ts_plays_exactly() {
+    init();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(segs) = ffmpeg_segments(dir.path(), 4) else {
+        return;
+    };
+    let server = TestServer::start();
+    let refs: Vec<&Seg> = segs.iter().collect();
+    let mut media = publish(&server, "x", &refs, FLOW_BASE);
+    // TAMS reports the used part of each object (object_timerange): the 2 s from its first
+    // video frame.
+    for (m, s) in media.iter_mut().zip(&segs) {
+        m.object_range_ns = Some((s.first_pts, s.first_pts + 2 * SEC));
+    }
+    let n: Vec<usize> = segs.iter().map(|s| s.frames.len()).collect();
+    assert_eq!(n, vec![50; 4], "segment frame counts");
+    let c = clip(
+        "x",
+        media,
+        FLOW_BASE + 480_000_000,
+        FLOW_BASE + 6_200_000_000,
+    );
+    let status = StatusHandle::default();
+    let t = Instant::now();
+    let dec = open(&c, &fast_http(), &status).unwrap();
+    let d = drain(&dec);
+    let all: Vec<u64> = segs.iter().flat_map(|s| s.frames.clone()).collect();
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(got, all[12..155], "{:?}", status.snapshot());
+    assert_eq!(d.audio_samples, 274_560); // 5.72 s
+    let st = status.snapshot();
+    assert_eq!(st.segments_failed + st.fill_video_frames, 0, "{st:?}");
+    assert!(t.elapsed() < Duration::from_secs(15));
+}
+
+/// GStreamer's tsdemux rebases timestamps; the object (container) PTS that ts_offset refers
+/// to must be recovered from the packets.
+#[test]
+fn container_pts_is_read_from_ts_packets() {
+    init();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(segs) = ffmpeg_segments(dir.path(), 2) else {
+        return;
+    };
+    // ffmpeg cuts at 2 s with its 1.4 s initial offset: 1.4 s, 3.4 s.
+    assert_eq!(segs[0].first_pts, 1_400_000_000);
+    assert_eq!(segs[1].first_pts, 3_400_000_000);
+    let t = scan_ts_pts(&segs[1].bytes);
+    assert_eq!(t.audio_min, Some(3_405_333_333));
+    // ... while tsdemux reports a PCR-rebased PTS (0.7 s for every segment).
+    let p = dir.path().join("seg_0001.ts");
+    assert_ne!(reference_decode(&p).0, segs[1].first_pts);
+}
+
+#[test]
+fn expired_presigned_urls_are_refreshed_through_the_resolver() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool()[..2].iter().collect();
+    let fresh = publish(&server, "e", &segs, FLOW_BASE);
+    // The listing handed out URLs that are already expired (403).
+    let mut stale = fresh.clone();
+    for (k, m) in stale.iter_mut().enumerate() {
+        server.route(&format!("/old{k}.ts"), Route::Status(403));
+        m.urls = vec![server.url(&format!("/old{k}.ts"))];
+    }
+    let c = clip("e", stale, FLOW_BASE, FLOW_BASE + 4 * SEC);
+    let calls = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let refresh: UrlRefresh = {
+        let calls = calls.clone();
+        Arc::new(move |seg| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            fresh
+                .iter()
+                .find(|s| s.object_id == seg.object_id)
+                .map(|s| s.urls.clone())
+        })
+    };
+    let status = StatusHandle::default();
+    let dec = open_clip_with(
+        &c,
+        &OpenCtx {
+            format: ProgramFormat::default(),
+            queues: QueueSizes::default(),
+            status: status.clone(),
+        },
+        &fast_http(),
+        Some(refresh),
+    )
+    .unwrap();
+    let d = drain(&dec);
+    let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
+    assert_eq!(got, reference(2));
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    let st = status.snapshot();
+    assert_eq!(st.segments_failed + st.fill_video_frames, 0, "{st:?}");
+}
+
+#[test]
+fn segment_without_any_stream_fails_fast() {
+    init();
+    let server = TestServer::start();
+    let segs: Vec<&Seg> = pool()[..2].iter().collect();
+    let media = publish(&server, "g", &segs, FLOW_BASE);
+    server.route("/g/0.ts", Route::Body(Arc::new(vec![0x42; 50_000])));
+    let c = clip("g", media, FLOW_BASE, FLOW_BASE + 4 * SEC);
+    let mut cfg = fast_http();
+    cfg.stall_timeout = Duration::from_secs(60); // only the no-stream limit may apply
+    let status = StatusHandle::default();
+    let t = Instant::now();
+    let dec = open(&c, &cfg, &status).unwrap();
+    let d = drain(&dec);
+    assert_eq!(d.frames.len(), 100);
+    assert_eq!(status.snapshot().segments_failed, 1);
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
 }

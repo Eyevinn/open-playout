@@ -15,9 +15,28 @@ pub struct TamsAuthConfig {
     pub api_token: Option<String>,
     pub osc_access_token: Option<String>,
     pub osc_token_url: Option<String>,
+    /// Explicit OSC service id (otherwise derived from the gateway host).
+    pub osc_service_id: Option<String>,
     pub auth_header: Option<AuthHeader>,
     /// Extra origins a SAT may be sent to (tests / private gateways).
     pub allow_gateways: Vec<String>,
+    /// Origins (scheme://host[:port]) the static token may be sent to. The playlist names the
+    /// store, so a token is never sent to an origin that is not listed here (empty = never).
+    pub static_token_origins: Vec<String>,
+}
+
+/// `scheme://host[:port]` of a URL, lowercased, or None if it does not parse as http(s).
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
 }
 
 pub struct TamsResolver {
@@ -43,7 +62,25 @@ impl TamsResolver {
         match self.cfg.mode {
             None => b = b.no_auth(),
             Some(AuthMode::Static) => match &self.cfg.api_token {
-                Some(t) => b = b.static_token(Secret::new(t.clone())),
+                Some(t) => {
+                    // The token only goes to an origin the operator listed (TAMS_URL): a
+                    // playlist must not be able to redirect it to another host.
+                    let allowed = origin_of(&origin).is_some_and(|o| {
+                        self.cfg
+                            .static_token_origins
+                            .iter()
+                            .filter_map(|a| origin_of(a))
+                            .any(|a| a == o)
+                    });
+                    if !allowed {
+                        return Err(ResolveError::Other(format!(
+                            "store {} is not in the configured TAMS_URL allow-list; \
+                             refusing to send the static token",
+                            tams_client::redact_url(&origin)
+                        )));
+                    }
+                    b = b.static_token(Secret::new(t.clone()))
+                }
                 None => b = b.no_auth(),
             },
             Some(AuthMode::Osc) => {
@@ -53,6 +90,9 @@ impl TamsResolver {
                 b = b.osc(Secret::new(pat));
                 if let Some(u) = &self.cfg.osc_token_url {
                     b = b.osc_token_url(u.clone());
+                }
+                if let Some(id) = &self.cfg.osc_service_id {
+                    b = b.osc_service_id(id.clone());
                 }
             }
         }
@@ -86,5 +126,42 @@ impl ClipResolver for TamsResolver {
     async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
         let client = self.client_for(&item.tams.store)?;
         client.resolve(item).await.map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(origins: &[&str]) -> TamsAuthConfig {
+        TamsAuthConfig {
+            mode: Some(AuthMode::Static),
+            api_token: Some("secret-token".into()),
+            static_token_origins: origins.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn origin_parsing() {
+        assert_eq!(
+            origin_of("HTTPS://Ex.com:8/a?b").as_deref(),
+            Some("https://ex.com:8")
+        );
+        assert_eq!(origin_of("ftp://x"), None);
+        assert_eq!(origin_of("https://u:p@x/"), None);
+    }
+
+    #[test]
+    fn static_token_refused_for_unlisted_store() {
+        let r = TamsResolver::new(cfg(&["https://tams.example.com"]));
+        let err = r
+            .client_for("https://evil.example.org")
+            .expect_err("refused");
+        assert!(!err.to_string().contains("secret-token"));
+        assert!(r.client_for("https://tams.example.com/").is_ok());
+        assert!(r.client_for("https://tams.example.com.evil.org").is_err());
+        let none = TamsResolver::new(cfg(&[]));
+        assert!(none.client_for("https://tams.example.com").is_err());
     }
 }
