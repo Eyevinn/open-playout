@@ -1,0 +1,6 @@
+# Optional baseline of KNOWN findings. A waived FAIL/WARN is shown as WAIVED (with this text) in the text and
+# JSON reports, never as PASS, and does not fail the gate. Use `quality_gate.py --waivers tests/quality/waivers.toml`
+# (or E2E_QG_ARGS="--waivers tests/quality/waivers.toml") while a finding is open; remove the line when fixed.
+# Empty by default: the gate reports the truth.
+[waivers]
+# "video.hrd_present" = "finding QG-1: x264enc nal-hrd property overrides option-string (program.rs)"

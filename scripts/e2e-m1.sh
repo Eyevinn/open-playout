@@ -7,6 +7,11 @@
 #   loop           --loop for > 3 clip lengths; no CC/PCR/PTS discontinuity across loop boundaries
 #   rejects-format a 640x360 clip must be rejected (ADR 0001 s11) with non-zero exit and a clear error
 #   rejects-broken a truncated/corrupt clip must fail cleanly (non-zero, no panic, no hang)
+#   quality        (opt-in, not part of `all`) play a -23 LUFS clip once and run the broadcast quality gate
+#                  (tests/quality/quality_gate.py: ETSI TR 101 290, H.264 conformance, EBU R128, A/V sync,
+#                  SCTE-35) on the captured TS; reports in $OUT/quality.{json,txt,md}; non-zero on FAIL
+#   quality-selftest  (opt-in) the gate's own self-test: a golden stream must pass and ~40 deliberately
+#                  broken streams must fail for the right reason (needs ffmpeg; no server involved)
 #
 # Env:
 #   PLAYOUT_BIN      server binary (default target/debug/playout-server; built with cargo if missing)
@@ -15,6 +20,8 @@
 #   E2E_STREAMID     SRT streamid (default e2e-m1)
 #   E2E_CLIP_SECS    clip length for basic (default 10); loop uses E2E_LOOP_CLIP_SECS (default 6)
 #   E2E_SRT_PARAMS   extra query params appended to the srt URI (e.g. "&latency=200")
+#   E2E_QG_ARGS      extra arguments for quality_gate.py (e.g. "--strict --waivers tests/quality/waivers.toml")
+#   E2E_QUALITY_SECS clip length for the quality scenario (default 24: >= 12 GOPs of 2 s for A/V drift stats)
 #   E2E_SERVER_CMD   override server command (default "$PLAYOUT_BIN"); invoked as
 #                    $E2E_SERVER_CMD play --file F --srt-uri URI [--loop]   (used to self-test the harness)
 # Exit status: 0 all selected scenarios pass, 1 failure, 77 server binary unavailable (skipped).
@@ -147,6 +154,33 @@ scenario_loop() {
   analyze "$ts" --min-duration "$(python3 -c "print($secs*2.5)")"
 }
 
+scenario_quality() {
+  local secs=${E2E_QUALITY_SECS:-24} clip="$OUT/clip_${E2E_QUALITY_SECS:-24}s_m23lufs.mp4" port ts="$OUT/quality.ts"
+  # 0.0771 sine amplitude = -23 LUFS integrated (mono-equivalent on both channels), so the loudness check is meaningful
+  [[ -s "$clip" ]] || VOLUME=0.0771 "$ROOT/scripts/gen-test-clip.sh" "$clip" "$secs" >/dev/null || { fail "no clip"; return; }
+  port=$(free_port) || { fail "no port"; return; }
+  rm -f "$ts"
+  start_receiver "$port" "$ts" "$OUT/quality.recv.log" || { fail "receiver"; return; }
+  local rpid=$RECV_PID
+  start_server "$clip" "srt://127.0.0.1:$port?streamid=$STREAMID$EXTRA" "$OUT/quality.server.log"
+  local spid=$SRV_PID
+  wait_pid "$spid" $((secs * 3 + 30)) || { fail "server did not exit after EOF"; kill "$spid" 2>/dev/null; }
+  wait_pid "$rpid" 15 || { kill "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; }
+  check_no_panic "$OUT/quality.server.log"
+  [[ -s "$ts" ]] || { fail "no data received"; return; }
+  # shellcheck disable=SC2086
+  python3 -I "$ROOT/tests/quality/quality_gate.py" "$ts" --reference "$clip" \
+    --json "$OUT/quality.json" --text "$OUT/quality.txt" --markdown "$OUT/quality.md" --quiet ${E2E_QG_ARGS:-}
+  local rc=$?
+  grep -E "^\[(FAIL|SKIPPED|WARN)|^RESULT|summary" "$OUT/quality.txt" | sed 's/^/    /'
+  if ((rc != 0)); then fail "quality gate FAILED (see $OUT/quality.txt, $OUT/quality.json)"; else echo "  quality gate: PASS ($OUT/quality.txt)"; fi
+}
+
+scenario_quality_selftest() {
+  python3 -I "$ROOT/tests/quality/selftest.py" --out "$OUT/quality-selftest" | tail -n 8 || fail "gate self-test failed"
+  [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "gate self-test failed (see output above)"
+}
+
 scenario_rejects_format() {
   local clip="$OUT/clip_640x360.mp4" port ts="$OUT/reject-format.ts"
   gen_clip "$clip" 2 640 360 || { fail "no clip"; return; }
@@ -187,6 +221,8 @@ for s in "${SCEN[@]}"; do
     loop) scenario_loop ;;
     rejects-format) scenario_rejects_format ;;
     rejects-broken) scenario_rejects_broken ;;
+    quality) scenario_quality ;;
+    quality-selftest) scenario_quality_selftest ;;
     *) echo "unknown scenario $s" >&2; exit 2 ;;
   esac
 done

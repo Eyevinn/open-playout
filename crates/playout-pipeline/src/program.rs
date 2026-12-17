@@ -140,7 +140,10 @@ impl ProgramPipeline {
         venc.set_property("aud", true);
         // ~1 s VBV buffer and HRD CBR signalling so the encoder pads to the target rate.
         venc.set_property("vbv-buf-capacity", 1000u32);
-        venc.set_property("option-string", "nal-hrd=cbr:scenecut=0");
+        // NB: the x264enc `nal-hrd` element property overrides `option-string`, so HRD
+        // must be set as a property (found by the quality gate, TR/H.264 Annex C).
+        venc.set_property_from_str("nal-hrd", "cbr");
+        venc.set_property("option-string", "scenecut=0");
 
         let vparse = make("h264parse", "vparse")?;
         vparse.set_property("config-interval", -1i32); // SPS/PPS before every IDR

@@ -1,0 +1,134 @@
+# Open Playout broadcast-distribution quality gate: ALL thresholds live here.
+# Every value names the standard (or engineering rationale) it comes from. Override
+# a file per use case with `quality_gate.py --config other.toml` (missing keys fall
+# back to the defaults compiled into qg/config.py, which mirror this file).
+#
+# Standards referenced (short names used in the comments below):
+#   TR 101 290   ETSI TR 101 290 v1.4.1  Measurement guidelines for DVB systems (TS monitoring)
+#   ISO 13818-1  ISO/IEC 13818-1 / ITU-T H.222.0  MPEG-2 systems
+#   H.264        ITU-T H.264 (ISO/IEC 14496-10): Annex A (profiles/levels), Annex C (HRD), Annex E (VUI)
+#   TS 101 154   ETSI TS 101 154  Use of video/audio coding in DVB broadcast (profile/level, VUI)
+#   BT.709       ITU-R BT.709  HDTV colorimetry
+#   R128         EBU R 128 / Tech 3341 / Tech 3342 / Tech 3343, ITU-R BS.1770-4 / BS.2217
+#   R37          EBU R 37  relative timing of sound and vision
+#   SCTE 35      ANSI/SCTE 35 digital program insertion cueing messages
+
+[ts]
+# TR 101 290 1.1 TS_sync_loss: 2 consecutive corrupted sync bytes = loss (5 good = sync).
+sync_loss_consecutive = 2
+# TR 101 290 1.3.a PAT_error / 1.5.a PMT_error: sections must repeat at least every 0.5 s.
+pat_max_interval_ms = 500
+pmt_max_interval_ms = 500
+# TR 101 290 1.6 PID_error: a referenced PID must occur within a user-defined period.
+# 5 s is the value commonly used for elementary streams; 0.5 s would be unfair for audio PES at 1 s PES length.
+pid_timeout_s = 5.0
+# TR 101 290 2.3a PCR_repetition_error: PCR interval must not exceed 40 ms.
+pcr_repetition_max_ms = 40.0
+# TR 101 290 2.3b PCR_discontinuity_indicator_error: delta > 100 ms (or negative) without the
+# discontinuity_indicator. ISO 13818-1 2.4.2.2: PCR at least every 100 ms.
+pcr_discontinuity_max_ms = 100.0
+# TR 101 290 2.4 PCR_accuracy_error: PCR deviation from ideal position must be within +-500 ns.
+pcr_accuracy_max_ns = 500.0
+# TR 101 290 2.5 PTS_error: PTS repetition period of a PES stream must not exceed 700 ms.
+pts_repetition_max_ms = 700.0
+# TR 101 290 3.x (DVB SI tables: NIT/SDT/EIT/TDT/...). Open Playout emits a bare PAT/PMT
+# contribution stream over SRT, not a DVB multiplex, so SI checks are reported as N/A unless true.
+require_dvb_si = false
+# Expected total mux bitrate (kbit/s); 0 = do not check. Server default: (4000+128)*1.15 = 4747.
+expected_mux_kbps = 0
+mux_bitrate_tolerance_pct = 2.0
+# Minimum capture length (s) for a meaningful analysis; shorter files only give INFO for statistics.
+min_duration_s = 3.0
+
+[video]
+codec = "h264"
+width = 1280
+height = 720
+fps_num = 25
+fps_den = 1
+# TS 101 154 (H.264 HDTV): High (or Main) profile; level <= 4.0 for 25 Hz HD. level_idc = level * 10.
+allowed_profiles = ["High", "Main"]
+max_level_idc = 40
+# Chroma format / bit depth (TS 101 154: 4:2:0, 8 bit for H.264 HD).
+chroma_format_idc = 1
+bit_depth = 8
+# VUI (H.264 Annex E; TS 101 154 recommends signalling colour for HD). BT.709 = 1/1/1, limited range.
+require_vui = true
+require_colour_description = true
+colour_primaries = 1
+transfer_characteristics = 1
+matrix_coefficients = 1
+full_range = false
+# VUI timing_info must be present and give the program frame rate (time_scale / (2 * num_units_in_tick) for frames).
+require_timing_info = true
+require_fixed_frame_rate = true
+# Sample aspect ratio 1:1 for 1280x720 / 1920x1080 square pixels.
+sar = [1, 1]
+# GOP: x264 key-int-max for 2 s at 25 fps = 50. Every IDR interval must be exactly this (scenecut=0),
+# except the first GOP (stream may start mid-GOP) and the last (truncated).
+gop_seconds = 2.0
+gop_tolerance_frames = 0
+# Video PTS/DTS cadence tolerance in ms (one 90 kHz tick = 0.011 ms; frame duration 40 ms).
+cadence_tolerance_ms = 2.0
+# Maximum IDR spacing regardless of gop_seconds (DVB/HLS/DASH segmenters need <= 2 s... 5 s hard cap).
+max_idr_interval_s = 5.0
+# Policy of this server (ADR 0001 / program.rs: bframes=0, zerolatency): no B frames, no reordering,
+# closed GOP only (no non-IDR recovery-point random access), PTS == DTS.
+allow_b_frames = false
+# Encoder rate control (program.rs: bitrate=4000, pass=cbr, vbv-buf-capacity=1000 ms, nal-hrd=cbr).
+expected_bitrate_kbps = 4000
+expected_cpb_kbit = 4000
+bitrate_tolerance_pct = 10.0
+# H.264 Annex C CBR HRD: require nal_hrd_parameters + cbr_flag, buffer must neither under- nor overflow.
+require_hrd = true
+require_hrd_cbr = true
+# Allowed overshoot of the declared leaky bucket (kbit) before a violation is counted (rounding).
+hrd_slack_bits = 64
+# T-STD proxy: an access unit must be completely delivered (PCR time of its last packet) before its DTS.
+# TR 101 290 3.3 Buffer_error covers the full TB/MB/EB model; we test the EB-underflow condition.
+stc_dts_margin_ms = 0.0
+# Maximum DTS - PCR(first byte) delay of a frame (ISO 13818-1 2.4.2.6: VBV delay <= 1 s for TS in broadcast
+# practice; 4000 kbit buffer at 4000 kbit/s = 1 s).
+max_decode_delay_ms = 1100.0
+
+[audio]
+codec = "aac"
+profile = "LC"
+sample_rate = 48000
+channels = 2
+bitrate_kbps = 128
+bitrate_tolerance_pct = 20.0
+# EBU R128 s.3: programme loudness -23 LUFS +-0.5 LU (live +-1.0 LU, Tech 3341 s.2.2 / R128 s2 note).
+target_lufs = -23.0
+tolerance_lu = 1.0
+# EBU R128 s.3: max permitted true-peak level -1 dBTP (BS.1770-4 Annex 2 measurement).
+true_peak_max_dbtp = -1.0
+# Tech 3342: LRA is a descriptor with no normative limit. WARN above this value (typical drama/music <= 20).
+lra_max_lu = 20.0
+# Loudness is only meaningful on enough programme material (BS.1770 gating blocks 400 ms, 75 % overlap).
+min_loudness_duration_s = 5.0
+# If a reference media file is given (--reference), the playout path must be level transparent.
+reference_delta_max_lu = 0.5
+# R37: sound may lead picture by at most 40 ms and lag by at most 60 ms.
+av_audio_early_max_ms = 40.0
+av_audio_late_max_ms = 60.0
+# Engineering limit: relative A/V drift over the run (ppm). 10 ppm = 36 ms/hour, i.e. R37 window holds for hours.
+av_drift_max_ppm = 10.0
+av_min_duration_s = 8.0
+# Dead-air detection (operational practice, not a standard): WARN if audio stays below this level longer than max.
+silence_threshold_db = -60.0
+silence_max_s = 5.0
+# Per-stream timestamp cadence (PTS vs sample count / frame count), tolerance in ms (90 kHz tick = 0.011 ms).
+cadence_tolerance_ms = 2.0
+
+[scte35]
+# M2 feature. false: report "NOT PRESENT" (N/A) when no SCTE-35 PID exists; true: absence is a FAIL.
+require = false
+# SCTE 35 s.8 / operational practice (SCTE 67): cue must arrive ahead of the splice point. Default 4 s.
+min_preroll_s = 4.0
+# SCTE 35 s.6.3 / s.9: splice_time PTS must hit an access unit that is an IDR (SAP type 1/2).
+require_idr_at_splice = true
+# How far (in frames) the splice PTS may be from a video access unit PTS.
+splice_pts_tolerance_frames = 0.5
+# SCTE 35: stream_type 0x86, section on its own PID, repeat/insert before the splice (no repetition limit).
+require_registration_descriptor = false
