@@ -105,18 +105,27 @@ impl SrtConfig {
     }
 }
 
-/// Strip any passphrase from a URI before it appears in an error message.
+/// Strip every passphrase from a URI before it appears in an error message.
+///
+/// Parses the query like `parse` does: splits on `&` and blanks the value of each
+/// pair whose (percent-decoded, case-insensitive) key is `passphrase`, so repeated
+/// or oddly cased parameters are covered too.
 fn redact(uri: &str) -> String {
-    match uri.split_once("passphrase=") {
-        Some((head, tail)) => {
-            let after = tail
-                .split_once('&')
-                .map(|(_, r)| format!("&{r}"))
-                .unwrap_or_default();
-            format!("{head}passphrase=<redacted>{after}")
-        }
-        None => uri.to_string(),
-    }
+    let Some((base, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            if percent_decode(key).eq_ignore_ascii_case("passphrase") {
+                format!("{key}=<redacted>")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    format!("{base}?{}", pairs.join("&"))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -139,6 +148,16 @@ fn percent_decode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redact_hides_every_passphrase() {
+        let r = redact("srt://h:1?passphrase=a&streamid=x&PassPhrase=b&pass%70hrase=c");
+        assert!(
+            !r.contains("=a") && !r.contains("=b") && !r.contains("=c"),
+            "{r}"
+        );
+        assert!(r.contains("streamid=x"));
+    }
+
     use super::*;
 
     #[test]
