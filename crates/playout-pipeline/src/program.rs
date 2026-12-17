@@ -1,0 +1,496 @@
+//! The persistent program pipeline (ADR 0001 §2):
+//!
+//! ```text
+//! appsrc(video I420) -> x264enc (CBR) -> h264parse \
+//!                                                    mpegtsmux (CBR, PCR) -> srtsink (caller)
+//! appsrc(audio F32)  -> audioconvert -> avenc_aac -> aacparse /
+//! ```
+//!
+//! The pipeline owns the output for the whole process lifetime. Clips never touch it
+//! directly: the engine pushes re-stamped raw frames into the two appsrcs. A supervisor
+//! thread watches the bus; errors are logged and the pipeline is restarted (with backoff)
+//! instead of stopping the process.
+//!
+//! Extension points for later milestones (not implemented here): SCTE-35 goes on
+//! `mpegtsmux` (`scte-35-pid`) plus a force-key-unit event on the video encoder; a WHEP
+//! monitor branch tees off after the muxer.
+
+use crate::format::ProgramFormat;
+use crate::srt::SrtConfig;
+use crate::status::{OutputState, StatusHandle};
+use anyhow::{anyhow, Context, Result};
+use gst::prelude::*;
+use gstreamer as gst;
+use gstreamer_app as gst_app;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where the transport stream goes.
+#[derive(Debug, Clone)]
+pub enum Output {
+    /// SRT caller towards an srt-splice block / receiver (the production output).
+    Srt(SrtConfig),
+    /// Write the TS to a file (tests and debugging only).
+    File(PathBuf),
+    /// Discard (tests).
+    Null,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgramConfig {
+    pub format: ProgramFormat,
+    pub output: Output,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    /// Total multiplex bitrate (kbps); null packets pad up to it for CBR. Default:
+    /// (video + audio) * 1.15, which leaves room for TS/PES overhead.
+    pub mux_bitrate_kbps: Option<u32>,
+    /// Maximum GOP length in seconds (x264 key-int-max).
+    pub gop_seconds: u32,
+    /// PCR interval in milliseconds (<= 100 per ETSI TR 101 290).
+    pub pcr_interval_ms: u32,
+    /// Delay between (re)connect attempts of the output.
+    pub reconnect_delay: Duration,
+}
+
+impl ProgramConfig {
+    pub fn new(format: ProgramFormat, output: Output) -> Self {
+        Self {
+            format,
+            output,
+            video_bitrate_kbps: 4000,
+            audio_bitrate_kbps: 128,
+            mux_bitrate_kbps: None,
+            gop_seconds: 2,
+            pcr_interval_ms: 40,
+            reconnect_delay: Duration::from_secs(1),
+        }
+    }
+
+    pub fn effective_mux_bitrate_kbps(&self) -> u32 {
+        self.mux_bitrate_kbps
+            .unwrap_or((self.video_bitrate_kbps + self.audio_bitrate_kbps) * 115 / 100)
+    }
+}
+
+struct Shared {
+    /// Incremented each time the pipeline (re)enters PLAYING; the timeline restarts at 0.
+    epoch: AtomicU64,
+    playing: AtomicBool,
+    shutdown: AtomicBool,
+    eos: Mutex<bool>,
+    eos_cv: Condvar,
+}
+
+pub struct ProgramPipeline {
+    pipeline: gst::Pipeline,
+    video: gst_app::AppSrc,
+    audio: gst_app::AppSrc,
+    format: ProgramFormat,
+    shared: Arc<Shared>,
+    status: StatusHandle,
+    supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
+    reconnect_delay: Duration,
+    /// After EOS reaches the sink, keep the SRT socket open this long so the receiver can
+    /// still pull the tail (SRT delivers on its latency schedule).
+    drain_grace: Duration,
+}
+
+fn make(factory: &str, name: &str) -> Result<gst::Element> {
+    gst::ElementFactory::make(factory)
+        .name(name)
+        .build()
+        .with_context(|| format!("GStreamer element '{factory}' is not available"))
+}
+
+impl ProgramPipeline {
+    pub fn new(cfg: &ProgramConfig, status: StatusHandle) -> Result<Self> {
+        gst::init()?;
+        let f = cfg.format;
+        let pipeline = gst::Pipeline::with_name("program");
+
+        let mk_appsrc = |name: &str, caps: gst::Caps| -> Result<gst_app::AppSrc> {
+            let src = make("appsrc", name)?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| anyhow!("appsrc downcast"))?;
+            src.set_caps(Some(&caps));
+            src.set_format(gst::Format::Time);
+            src.set_is_live(true);
+            src.set_do_timestamp(false);
+            src.set_block(false);
+            // Overload protection: drop oldest rather than grow without bound.
+            src.set_max_bytes(256 * 1024 * 1024);
+            src.set_property_from_str("leaky-type", "downstream");
+            Ok(src)
+        };
+        let video = mk_appsrc("vsrc", f.video_caps())?;
+        let audio = mk_appsrc("asrc", f.audio_caps())?;
+
+        let key_int = (f.fps_num * cfg.gop_seconds / f.fps_den).max(1);
+        let venc = make("x264enc", "venc")?;
+        venc.set_property("bitrate", cfg.video_bitrate_kbps);
+        venc.set_property_from_str("pass", "cbr");
+        venc.set_property_from_str("tune", "zerolatency");
+        venc.set_property_from_str("speed-preset", "veryfast");
+        venc.set_property("key-int-max", key_int);
+        venc.set_property("bframes", 0u32);
+        venc.set_property("byte-stream", true);
+        venc.set_property("aud", true);
+        // ~1 s VBV buffer and HRD CBR signalling so the encoder pads to the target rate.
+        venc.set_property("vbv-buf-capacity", 1000u32);
+        venc.set_property("option-string", "nal-hrd=cbr:scenecut=0");
+
+        let vparse = make("h264parse", "vparse")?;
+        vparse.set_property("config-interval", -1i32); // SPS/PPS before every IDR
+        let vcaps = make("capsfilter", "vcaps")?;
+        vcaps.set_property(
+            "caps",
+            gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build(),
+        );
+
+        let aconv = make("audioconvert", "aconv")?;
+        let aenc = make("avenc_aac", "aenc")?;
+        aenc.set_property("bitrate", (cfg.audio_bitrate_kbps * 1000) as i32);
+        let aparse = make("aacparse", "aparse")?;
+        let acaps = make("capsfilter", "acaps")?;
+        acaps.set_property(
+            "caps",
+            gst::Caps::builder("audio/mpeg")
+                .field("mpegversion", 4i32)
+                .field("stream-format", "adts")
+                .build(),
+        );
+
+        let mux = make("mpegtsmux", "mux")?;
+        mux.set_property("bitrate", cfg.effective_mux_bitrate_kbps() as u64 * 1000);
+        mux.set_property("pcr-interval", cfg.pcr_interval_ms * 90);
+        mux.set_property("pat-interval", 9000u32);
+        mux.set_property("pmt-interval", 9000u32);
+        // 7 TS packets (1316 bytes) per buffer: one SRT payload.
+        mux.set_property("alignment", 7i32);
+        mux.set_property("latency", 100_000_000u64);
+
+        // Decouples the muxer thread from the sink (SRT back-pressure) and satisfies the
+        // sink's latency query.
+        let outq = make("queue", "outq")?;
+        outq.set_property("max-size-buffers", 0u32);
+        outq.set_property("max-size-bytes", 0u32);
+        outq.set_property("max-size-time", 1_000_000_000u64);
+        // Live semantics: if the network cannot take the TS (peer down, reconnecting),
+        // drop the oldest data instead of stalling the encoders and the timeline.
+        outq.set_property_from_str("leaky", "downstream");
+
+        let sink = match &cfg.output {
+            Output::Srt(srt) => {
+                let s = make("srtsink", "out")?;
+                s.set_property_from_str("mode", "caller");
+                s.set_property("uri", format!("srt://{}:{}", srt.host, srt.port));
+                // The uri property resets mode on some versions; set mode again after it.
+                s.set_property_from_str("mode", "caller");
+                if let Some(id) = &srt.streamid {
+                    s.set_property("streamid", id);
+                }
+                if let Some(p) = &srt.passphrase {
+                    s.set_property("passphrase", p);
+                }
+                if let Some(l) = srt.latency_ms {
+                    s.set_property("latency", l as i32);
+                }
+                s.set_property("async", false);
+                s
+            }
+            Output::File(p) => {
+                let s = make("filesink", "out")?;
+                s.set_property("location", p.to_string_lossy().as_ref());
+                s.set_property("async", false);
+                s
+            }
+            Output::Null => {
+                let s = make("fakesink", "out")?;
+                s.set_property("sync", true);
+                s.set_property("async", false);
+                s
+            }
+        };
+
+        pipeline.add_many([
+            video.upcast_ref(),
+            audio.upcast_ref(),
+            &venc,
+            &vparse,
+            &vcaps,
+            &aconv,
+            &aenc,
+            &aparse,
+            &acaps,
+            &mux,
+            &outq,
+            &sink,
+        ])?;
+        gst::Element::link_many([video.upcast_ref(), &venc, &vparse, &vcaps, &mux])
+            .context("linking video branch")?;
+        gst::Element::link_many([audio.upcast_ref(), &aconv, &aenc, &aparse, &acaps, &mux])
+            .context("linking audio branch")?;
+        gst::Element::link_many([&mux, &outq, &sink]).context("linking mux to sink")?;
+
+        Ok(Self {
+            pipeline,
+            video,
+            audio,
+            format: f,
+            shared: Arc::new(Shared {
+                epoch: AtomicU64::new(0),
+                playing: AtomicBool::new(false),
+                shutdown: AtomicBool::new(false),
+                eos: Mutex::new(false),
+                eos_cv: Condvar::new(),
+            }),
+            status,
+            supervisor: Mutex::new(None),
+            reconnect_delay: cfg.reconnect_delay,
+            drain_grace: match &cfg.output {
+                Output::Srt(srt) => {
+                    Duration::from_millis(srt.latency_ms.unwrap_or(125) as u64 * 2 + 300)
+                }
+                _ => Duration::ZERO,
+            },
+        })
+    }
+
+    pub fn format(&self) -> ProgramFormat {
+        self.format
+    }
+
+    /// Starts the supervisor thread: brings the pipeline to PLAYING (retrying while the
+    /// SRT peer is unreachable) and keeps it running across bus errors.
+    pub fn start(&self) {
+        let mut guard = self.supervisor.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let pipeline = self.pipeline.clone();
+        let shared = self.shared.clone();
+        let status = self.status.clone();
+        let delay = self.reconnect_delay;
+        *guard = Some(
+            std::thread::Builder::new()
+                .name("program-supervisor".into())
+                .spawn(move || supervise(pipeline, shared, status, delay))
+                .expect("spawn supervisor"),
+        );
+    }
+
+    /// True while the pipeline is PLAYING and accepting buffers.
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Acquire)
+    }
+
+    /// Changes whenever the pipeline restarts; the running time then restarts from zero.
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::Acquire)
+    }
+
+    /// Pipeline running time (clock time minus base time), if PLAYING.
+    pub fn running_time(&self) -> Option<gst::ClockTime> {
+        if !self.is_playing() {
+            return None;
+        }
+        let clock = self.pipeline.clock()?;
+        let base = self.pipeline.base_time()?;
+        clock.time()?.checked_sub(base)
+    }
+
+    pub fn wait_playing(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.is_playing() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.is_playing()
+    }
+
+    pub fn push_video(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {
+        self.video.push_buffer(buf).map(|_| ())
+    }
+
+    pub fn push_audio(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {
+        self.audio.push_buffer(buf).map(|_| ())
+    }
+
+    /// Queued bytes in the video appsrc (diagnostics / overload detection).
+    pub fn video_backlog_bytes(&self) -> u64 {
+        self.video.current_level_bytes()
+    }
+
+    /// Sends EOS on both inputs and waits until it reaches the sink (or timeout).
+    pub fn drain(&self, timeout: Duration) -> bool {
+        if self.is_playing() {
+            let _ = self.video.end_of_stream();
+            let _ = self.audio.end_of_stream();
+        }
+        let mut eos = self.shared.eos.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !*eos {
+            let now = Instant::now();
+            if now >= deadline || !self.is_playing() {
+                break;
+            }
+            eos = self
+                .shared
+                .eos_cv
+                .wait_timeout(eos, deadline - now)
+                .unwrap()
+                .0;
+        }
+        let reached = *eos;
+        drop(eos);
+        if reached && !self.drain_grace.is_zero() {
+            std::thread::sleep(self.drain_grace);
+        }
+        reached
+    }
+
+    /// Stops the supervisor and sets the pipeline to NULL.
+    pub fn shutdown(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.supervisor.lock().unwrap().take() {
+            let _ = h.join();
+        } else {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
+}
+
+impl Drop for ProgramPipeline {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn describe_error(msg: &gst::message::Error) -> String {
+    let src = msg
+        .src()
+        .map(|s| s.path_string().to_string())
+        .unwrap_or_else(|| "?".into());
+    format!(
+        "{src}: {} ({})",
+        msg.error(),
+        msg.debug().unwrap_or_default()
+    )
+}
+
+fn supervise(pipeline: gst::Pipeline, shared: Arc<Shared>, status: StatusHandle, delay: Duration) {
+    let bus = pipeline.bus().expect("pipeline has a bus");
+    let mut first = true;
+    'outer: while !shared.shutdown.load(Ordering::Acquire) {
+        status.update(|s| {
+            s.output = if first {
+                OutputState::Connecting
+            } else {
+                OutputState::Reconnecting
+            }
+        });
+        bus.set_flushing(true);
+        bus.set_flushing(false);
+        *shared.eos.lock().unwrap() = false;
+
+        // Bring up. A failing srtsink (peer unreachable) fails the state change.
+        let up = match pipeline.set_state(gst::State::Playing) {
+            Ok(_) => {
+                // Live pipeline: wait for the state change to complete.
+                let (res, cur, _) = pipeline.state(gst::ClockTime::from_seconds(10));
+                res.is_ok() && cur == gst::State::Playing
+            }
+            Err(_) => false,
+        };
+        if !up {
+            // Collect why, then retry.
+            while let Some(m) = bus.pop() {
+                if let gst::MessageView::Error(e) = m.view() {
+                    tracing::warn!(error = %describe_error(e), "program output failed to start");
+                    status.update(|s| s.last_error = Some(describe_error(e)));
+                }
+            }
+            tracing::warn!(retry_in = ?delay, "program output not up (SRT peer unreachable?); retrying");
+            let _ = pipeline.set_state(gst::State::Null);
+            if sleep_unless(&shared, delay) {
+                break;
+            }
+            first = false;
+            continue;
+        }
+
+        shared.epoch.fetch_add(1, Ordering::AcqRel);
+        shared.playing.store(true, Ordering::Release);
+        status.update(|s| {
+            s.output = OutputState::Up;
+            if !first {
+                s.output_restarts += 1;
+            }
+        });
+        tracing::info!("program pipeline PLAYING");
+        first = false;
+
+        loop {
+            if shared.shutdown.load(Ordering::Acquire) {
+                break 'outer;
+            }
+            let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
+                continue;
+            };
+            use gst::MessageView as V;
+            match msg.view() {
+                V::Error(e) => {
+                    let d = describe_error(e);
+                    tracing::error!(error = %d, "program pipeline error; restarting output");
+                    status.update(|s| s.last_error = Some(d));
+                    break;
+                }
+                V::Warning(w) => tracing::warn!(
+                    "program pipeline warning: {} ({})",
+                    w.error(),
+                    w.debug().unwrap_or_default()
+                ),
+                V::Latency(_) => {
+                    let _ = pipeline.recalculate_latency();
+                }
+                V::Eos(_) => {
+                    tracing::info!("program pipeline EOS");
+                    *shared.eos.lock().unwrap() = true;
+                    shared.eos_cv.notify_all();
+                }
+                _ => {}
+            }
+        }
+        // Error path: tear down and reconnect.
+        shared.playing.store(false, Ordering::Release);
+        status.update(|s| s.output = OutputState::Reconnecting);
+        let _ = pipeline.set_state(gst::State::Null);
+        if sleep_unless(&shared, delay) {
+            break;
+        }
+    }
+    shared.playing.store(false, Ordering::Release);
+    let _ = pipeline.set_state(gst::State::Null);
+    status.update(|s| s.output = OutputState::Down);
+    shared.eos_cv.notify_all();
+}
+
+/// Sleeps `d` unless shutdown is requested. Returns true when shutting down.
+fn sleep_unless(shared: &Shared, d: Duration) -> bool {
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shared.shutdown.load(Ordering::Acquire)
+}

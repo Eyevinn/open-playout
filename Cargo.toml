@@ -20,5 +20,7 @@ gstreamer = "0.23"
 gstreamer-app = "0.23"
 gstreamer-video = "0.23"
 gstreamer-audio = "0.23"
+gstreamer-pbutils = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
 gstreamer-webrtc = "0.23"
 gstreamer-sdp = "0.23"

@@ -10,5 +10,10 @@ gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
 gstreamer-audio.workspace = true
+gstreamer-pbutils.workspace = true
+thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
