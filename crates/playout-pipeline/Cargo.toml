@@ -1,0 +1,14 @@
+[package]
+name = "playout-pipeline"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+playout-core = { path = "../playout-core" }
+tams-client = { path = "../tams-client" }
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+gstreamer-audio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

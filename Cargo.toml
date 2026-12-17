@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/playout-core", "crates/tams-client", "crates/playout-pipeline", "crates/playout-server"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde"] }
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+gstreamer-audio = "0.23"
+gstreamer-webrtc = "0.23"
+gstreamer-sdp = "0.23"

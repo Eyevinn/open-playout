@@ -1,0 +1,12 @@
+[package]
+name = "playout-server"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+playout-core = { path = "../playout-core" }
+playout-pipeline = { path = "../playout-pipeline" }
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
