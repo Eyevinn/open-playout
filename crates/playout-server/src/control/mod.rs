@@ -1,0 +1,166 @@
+//! HTTP control API (contract C4, `docs/milestones/M3.md`; hand-maintained [`openapi.json`](OPENAPI_JSON)).
+//!
+//! **Phase 0 skeleton.** The router, optional bearer auth, request log, problem+json errors, error
+//! mapping and the OpenAPI document are in place; the control handlers answer `501 not_implemented`
+//! until M3a wires them to a [`PlayoutControl`] implementation.
+//!
+//! Handlers stay thin and only talk to [`PlayoutControl`]; `playout-pipeline`'s `PlayoutController`
+//! (contract C3) implements it. Keeping a trait here lets the handlers be tested with a mock,
+//! without GStreamer.
+
+mod auth;
+mod error;
+mod handlers;
+mod state;
+
+#[allow(unused_imports)]
+pub use error::{ApiError, ERROR_CODES};
+#[allow(unused_imports)]
+pub use state::AppState;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{from_fn, from_fn_with_state};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use playout_core::control::{ControlError, ControlView, EditApplied, StatusEvent};
+use playout_core::edit::EditRequest;
+use playout_core::Playlist;
+use std::future::Future;
+use std::sync::Arc;
+
+/// The hand-maintained OpenAPI document served at `GET /openapi.json`.
+pub const OPENAPI_JSON: &str = include_str!("openapi.json");
+
+/// Maximum request body size (1 MiB); larger bodies get 413 `payload_too_large`.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Every route of the API as `(method, path)`. A test asserts that each one is documented in
+/// [`OPENAPI_JSON`] and vice versa.
+pub const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/playlist"),
+    ("PUT", "/playlist"),
+    ("PATCH", "/playlist"),
+    ("POST", "/take"),
+    ("POST", "/cut"),
+    ("GET", "/status"),
+    ("GET", "/events"),
+    ("GET", "/openapi.json"),
+    ("GET", "/health"),
+    ("GET", "/ready"),
+    ("GET", "/version"),
+];
+
+/// Control surface the handlers call. Implemented by `playout-pipeline::PlayoutController` (contract C3).
+///
+/// Mutating calls return only after the scheduler has applied or rejected the request (single
+/// scheduler thread, no shared mutable state); pre-flight (flow exists, covers range, format
+/// matches; max 8 in parallel, 5 s each) happens inside `edit`.
+pub trait PlayoutControl: Send + Sync + 'static {
+    /// Apply an edit (`PUT`/`PATCH`). `req.if_match` is filled from the `If-Match` header.
+    fn edit(
+        &self,
+        req: EditRequest,
+    ) -> impl Future<Output = Result<EditApplied, ControlError>> + Send;
+    /// Put `item_id` on air now.
+    fn take(
+        &self,
+        item_id: &str,
+        if_match: Option<u64>,
+    ) -> impl Future<Output = Result<EditApplied, ControlError>> + Send;
+    /// End the on-air item now.
+    fn cut(
+        &self,
+        if_match: Option<u64>,
+    ) -> impl Future<Output = Result<EditApplied, ControlError>> + Send;
+    /// Snapshot of the playlist including its revision.
+    fn playlist(&self) -> Arc<Playlist>;
+    /// Status snapshot.
+    fn view(&self) -> ControlView;
+    /// Events with id greater than `id` (ring buffer, 1000 entries).
+    fn events_since(&self, id: u64) -> Vec<StatusEvent>;
+}
+
+/// Control API configuration.
+#[derive(Clone, Default)]
+pub struct ControlConfig {
+    /// `CONTROL_API_TOKEN`: when set, control routes require `Authorization: Bearer <token>`.
+    /// Never logged (no `Debug` derive on purpose).
+    pub token: Option<Arc<str>>,
+}
+
+impl ControlConfig {
+    /// Log the startup warning required when no token is configured (never prints the token).
+    pub fn warn_if_open(&self) {
+        if self.token.is_none() {
+            tracing::warn!(
+                "CONTROL_API_TOKEN is not set: the control API has no authentication; \
+                 rely on the network or the OSC gate"
+            );
+        }
+    }
+}
+
+/// Build the router. `control = None` means the pipeline is not up yet (`/ready` answers 503).
+pub fn router<C: PlayoutControl>(cfg: &ControlConfig, control: Option<Arc<C>>) -> Router {
+    use axum::routing::post;
+    let state = Arc::new(AppState { control });
+
+    let protected = Router::new()
+        .route(
+            "/playlist",
+            get(handlers::get_playlist::<C>)
+                .put(handlers::put_playlist::<C>)
+                .patch(handlers::patch_playlist::<C>),
+        )
+        .route("/take", post(handlers::post_take::<C>))
+        .route("/cut", post(handlers::post_cut::<C>))
+        .route("/status", get(handlers::get_status::<C>))
+        .route("/events", get(handlers::get_events::<C>))
+        .layer(from_fn_with_state(cfg.token.clone(), auth::require_token));
+
+    let platform = Router::new()
+        .route("/openapi.json", get(openapi))
+        .route("/health", get(health))
+        .route("/ready", get(ready::<C>))
+        .route("/version", get(version));
+
+    protected
+        .merge(platform)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(from_fn(auth::log_and_normalize))
+}
+
+async fn openapi() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        OPENAPI_JSON,
+    )
+}
+
+async fn health() -> impl IntoResponse {
+    StatusCode::OK
+}
+
+async fn ready<C: PlayoutControl>(State(st): State<Arc<AppState<C>>>) -> impl IntoResponse {
+    if st.control.is_some() {
+        StatusCode::OK.into_response()
+    } else {
+        ApiError::not_ready("playout pipeline is not running yet").into_response()
+    }
+}
+
+async fn version() -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "name": "open-playout",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[cfg(test)]
+mod tests;

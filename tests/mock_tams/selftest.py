@@ -271,6 +271,98 @@ def main():
         tok()
         check("fault token_service_slow_ms", time.time() - t0 >= 0.28)
 
+
+    # ------------------------------------------------------------------ live flows (M3)
+    import segmenter
+    from taitime import fmt_ts as _fts
+    lclip = os.path.join(tmp, "live_clip.mp4")
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "24", "-c:v", "libx264", "-profile:v", "main",
+                    "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", lclip], check=True)
+    ldir, wdir = os.path.join(tmp, "live_al"), os.path.join(tmp, "live_wrap")
+    man = segmenter.split_clip(lclip, ldir, 1.0, 1000, align=True)
+    segmenter.split_clip(lclip, wdir, 1.0, 95440, align=True)
+    check("aligned: manifest aligned, object_start == timeline start, wrap epoch verified",
+          man["aligned"] and all(x["object_start_ns"] == x["timerange_start_ns"] for x in man["segments"]))
+    L, LW, LP, LR, LN = ("aaaaaaaa-0000-4000-8000-00000000000%d" % i for i in range(1, 6))
+    lcfg = {"default_limit": 50, "flows": [
+        {"id": L, "segments_dir": ldir, "epoch_s": 1000, "multi": False,
+         "live": {"initial_segments": 2, "start": "manual"}},
+        {"id": LW, "segments_dir": wdir, "epoch_s": 95440, "multi": False, "report_ts_offset": False,
+         "live": {"initial_segments": 6}},
+        {"id": LR, "segments_dir": ldir, "epoch_s": 1000, "multi": False, "live": {"initial_segments": 8, "retention_s": 3}},
+        {"id": LN, "segments_dir": ldir, "epoch_s": 1000, "multi": False, "live": {"initial_segments": 2, "longpoll": False}},
+        {"id": LP, "segments_dir": ldir, "epoch_s": 1000, "multi": False, "live": {"initial_segments": 2, "gap_at": [3], "stop_after": 6}}]}
+    with MockTams(lcfg, tmp) as m:
+        o = m.origin
+        seg = lambda fid, q="": jget(f"{o}/flows/{fid}/segments?limit=100{q}")  # noqa: E731
+        ends = lambda items: [parse_ts(i["timerange"][1:-1].split("_")[1]) for i in items]  # noqa: E731
+        check("live: manual start -> empty before POST /_admin/live/start", seg(L)[2] == [])
+        st, _, doc = jget(f"{o}/flows/{L}")
+        check("live: flow doc timerange is open-ended `[start_`", st == 200 and doc["timerange"] == "[1000:0_", str(doc.get("timerange")))
+        admin(m, "/_admin/live/start", {"flow": L})
+        items = seg(L)[2]
+        check("live: initial_segments visible right after start", len(items) == 2 and ends(items)[-1] == 1002 * NS)
+        check("live: ts_offset 0:0 on timeline-aligned objects", all(i["ts_offset"] == "0:0" for i in items))
+        u = items[0]["get_urls"][0]["url"]
+        b = http("GET", u)[2]
+        pts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0", "-"],
+                             input=b, capture_output=True).stdout.split()
+        check("live: object PTS == flow timeline (1000 s * 90 kHz)", pts and int(pts[0].decode().strip(",")) == 90_000_000, str(pts[:1]))
+        # real-time growth + long-poll
+        t0 = time.time()
+        newer = _fts(ends(items)[-1])
+        st, h, got = jget(f"{o}/flows/{L}/segments?limit=100&newer_than={newer}&wait_ms=5000")
+        dt = time.time() - t0
+        check("long-poll: newer_than+wait_ms held until the next segment (<= 1 s cadence), returns exactly it",
+              st == 200 and len(got) == 1 and got[0]["timerange"].startswith("[1002:0_") and dt < 1.5, f"{len(got)} dt={dt:.2f}")
+        log = jget(o + "/_admin/requests")[2]
+        check("long-poll: request log carries waited_ms and the query", any("newer_than" in r["query"] and r.get("waited_ms") is not None for r in log))
+        nxt = _fts(ends(got)[-1])
+        admin(m, "/_admin/live/pause", {"flow": L, "secs": 1.5})
+        t0 = time.time()
+        got = jget(f"{o}/flows/{L}/segments?limit=100&newer_than={nxt}&wait_ms=400")[2]
+        check("long-poll: nothing new within wait_ms -> [] after ~wait_ms", got == [] and 0.35 < time.time() - t0 < 1.0, f"dt={time.time() - t0:.2f}")
+        check("live: pause reported in admin state", jget(o + "/_admin/live?flow=" + L)[2]["paused"] is True)
+        time.sleep(1.2)
+        got = jget(f"{o}/flows/{L}/segments?limit=100&newer_than={nxt}&wait_ms=3000")[2]
+        check("live: after the pause publication resumes where it stopped (head stays behind: no burst)", len(got) == 1, str(len(got)))
+        # stop
+        n = len(seg(L)[2])
+        admin(m, "/_admin/live/stop", {"flow": L})
+        time.sleep(1.3)
+        st, _, doc = jget(f"{o}/flows/{L}")
+        check("live stop: no new segments, flow timerange closed", len(seg(L)[2]) == n and re.fullmatch(r"\[1000:0_\d+:\d+\)", doc["timerange"]) is not None, str(doc["timerange"]))
+        check("live stop: long-poll returns [] at once-ish after stop", jget(f"{o}/flows/{L}/segments?newer_than={_fts(1000 * NS + n * NS)}&wait_ms=300")[2] == [])
+        # unpublished object 404
+        f_ = m.st.by_id[LW]
+        un = f_.segments[f_.published_count() + 2]
+        check("live: unpublished object -> 404 NoSuchKey", http("GET", m.st.presign_url(f"/objects/{un['object_id']}", False))[0] == 404)
+        # wrap flow: gateway-0.3.0 reporting
+        wi = jget(f"{o}/flows/{LW}/segments?limit=100&include_object_timerange=true")[2]
+        check("wrap flow: ts_offset 0:0 and no object_timerange (report_ts_offset=false); PTS wraps inside the object stream",
+              all(i["ts_offset"] == "0:0" and "object_timerange" not in i for i in wi) and len(wi) >= 6)
+        # retention
+        time.sleep(1.1)
+        ri = seg(LR)[2]
+        first_end = ends(ri)[0]
+        head = ends(ri)[-1]
+        check("retention: segments older than retention_s are not listed", head - first_end <= 3 * NS + NS and len(ri) < 11, f"{len(ri)} listed")
+        gone = m.st.by_id[LR].segments[0]
+        check("retention: removed object -> 404", http("GET", m.st.presign_url(f"/objects/{gone['object_id']}", False))[0] == 404)
+        # no long-poll support: newer_than/wait_ms ignored (full listing, immediately)
+        t0 = time.time()
+        got = jget(f"{o}/flows/{LN}/segments?limit=100&newer_than={_fts(1010 * NS)}&wait_ms=3000")[2]
+        check("longpoll=false: newer_than/wait_ms ignored (returns the plain listing at once)", len(got) >= 2 and time.time() - t0 < 0.5)
+        # gap + stop_after
+        time.sleep(4.5)
+        gi = seg(LP)[2]
+        idx = [(parse_ts(i["timerange"][1:-1].split("_")[0]) - 1000 * NS) // NS for i in gi]
+        check("gap_at: segment 3 never published (hole), stop_after=6 closes the flow", 3 not in idx and idx == [0, 1, 2, 4, 5], str(idx))
+        check("stop_after: flow doc timerange closed", jget(f"{o}/flows/{LP}")[2]["timerange"].endswith(")"))
+        admin(m, "/_admin/live/gap", {"flow": L, "segments": 1})
+        check("admin /_admin/live/gap accepted", jget(o + "/_admin/live?flow=" + L)[0] == 200)
+
     # ------------------------------------------------------------------ CLI
     cfgp = os.path.join(tmp, "cli.json")
     json.dump({"host": "127.0.0.1", "port": 0, "flows": flows[:1], "auth": {"mode": "none"}}, open(cfgp, "w"))

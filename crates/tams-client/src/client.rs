@@ -64,6 +64,10 @@ pub struct ClientOptions {
     /// Slack when checking that segments cover a requested range (rounding of
     /// segment boundaries at the container timescale). Default 1 ms.
     pub coverage_tolerance: Duration,
+    /// Poll interval of [`TamsClient::resolve_window`] when the store ignores
+    /// `newer_than`/`wait_ms` (answers at once with nothing newer). Default 500 ms
+    /// (`PLAYOUT_LIVE_POLL_MS`).
+    pub live_poll: Duration,
     pub auth_header: AuthHeader,
 }
 
@@ -76,6 +80,7 @@ impl Default for ClientOptions {
             max_pages: 200,
             page_size: None,
             coverage_tolerance: Duration::from_millis(1),
+            live_poll: Duration::from_millis(500),
             auth_header: AuthHeader::default(),
         }
     }
@@ -650,6 +655,11 @@ impl TamsClientBuilder {
         self.opts.retry_delay = delay;
         self
     }
+    pub fn live_poll(mut self, d: Duration) -> Self {
+        self.opts.live_poll = d;
+        self
+    }
+
     pub fn coverage_tolerance(mut self, d: Duration) -> Self {
         self.opts.coverage_tolerance = d;
         self

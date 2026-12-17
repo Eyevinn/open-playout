@@ -1,0 +1,22 @@
+# Quality-gate thresholds for the M3 e2e (scripts/e2e-m3.sh): identical to thresholds.toml except that
+# SCTE-35 is REQUIRED (absence of the stream_type 0x86 PID is a FAIL). Load with
+#   python3 tests/quality/quality_gate.py CAPTURE.ts --config tests/quality/thresholds-m3.toml
+# Keys not listed fall back to the defaults compiled into qg/config.py (= thresholds.toml), so only the
+# SCTE-35 section needs restating. The default thresholds.toml stays at require = false (M2 e2e unchanged).
+#
+# Content-level SCTE-35 checks (event id, command, out_of_network, break_duration, auto_return, exact splice PTS,
+# IDR at the splice, pre-roll window, cancel sections) are NOT generic quality-gate checks: they need the playlist.
+# They live in tests/e2e/check_scte35.py. Planned QG additions (M3.md QA item 4, not implemented here):
+#   scte35.cancel, scte35.null_interval (heartbeat spacing when SCTE35_NULL_INTERVAL_MS > 0).
+
+[scte35]
+# SCTE-35 is a M3 feature: absence is a FAIL.
+require = true
+# Cue must arrive >= 4 s before its splice point (SCTE 67 operational practice); the e2e additionally pins the window to 5..8 s.
+min_preroll_s = 4.0
+# splice_time PTS must hit an IDR access unit (SAP 1/2): forced IDR at every splice point.
+require_idr_at_splice = true
+# The splice PTS must equal a video access unit PTS within half a frame (the e2e checker demands 0 ticks).
+splice_pts_tolerance_frames = 0.5
+# Registration descriptor 'CUEI' in the PMT is required for M3 (ADR 0001 s13 / SCTE 35 s.8.1).
+require_registration_descriptor = true

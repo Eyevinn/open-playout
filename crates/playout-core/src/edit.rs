@@ -1,17 +1,18 @@
-//! Inert types for Milestone 3 live playlist edits (ADR 0001 §12).
+//! Live playlist edits (ADR 0001 §12, M3): vocabulary and the pure [`apply`] function
+//! `(Playlist, EditRequest, HorizonView) -> Result<Playlist, EditRejection>`.
 //!
-//! Nothing here is applied in M2: these types fix the vocabulary so the control API,
-//! scheduler and docs agree early. Applying an edit will be a pure function
-//! `(Playlist, EditRequest, horizon view) -> Result<Playlist, EditError>` in M3.
+//! **Status: Phase 0 stub.** [`apply`] currently returns [`EditRejection::NotImplemented`]; the
+//! types are final (names may still change until the scheduler slice M3a lands).
 //!
-//! Semantics to be implemented in M3:
+//! Semantics:
 //! * Optimistic concurrency: `if_match` must equal the current [`crate::Playlist::revision`]
-//!   or the edit is rejected with [`EditRejection::RevisionMismatch`] (HTTP 412).
+//!   or the edit is rejected with [`EditRejection::RevisionMismatch`] (HTTP 409, `revision_conflict`).
 //! * Atomicity: an edit either applies completely (revision + 1) or not at all.
 //! * Frozen horizon: items reported frozen by
 //!   [`Scheduler::editability`](crate::scheduler::Scheduler::editability) may not be touched
 //!   unless `take` is set, which requests an explicit immediate cut.
 
+use crate::scheduler::HorizonView;
 use crate::{Playlist, PlaylistItem};
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +93,7 @@ pub struct EditRequest {
     pub op: EditOp,
 }
 
-/// Why an edit is rejected (reserved for M3).
+/// Why an edit is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum EditRejection {
@@ -105,6 +106,8 @@ pub enum EditRejection {
     TouchesFrozenItems {
         /// Ids of the frozen items concerned.
         item_ids: Vec<String>,
+        /// Items starting before this timeline time (ns) are frozen.
+        frozen_until_ns: i64,
     },
     /// A referenced item id does not exist.
     UnknownItem {
@@ -116,4 +119,49 @@ pub enum EditRejection {
         /// Validation message.
         message: String,
     },
+    /// Stub marker: the operation is not implemented yet. Removed when [`apply`] lands (M3a).
+    NotImplemented,
+}
+
+/// Apply `req` to `pl` and return the new playlist with `revision + 1`, or reject it.
+///
+/// Pure and atomic: on `Err` nothing changed. Accepted iff `req.if_match` (when present) equals
+/// `pl.revision` and the frozen prefix of `view` (ids and content, including cues) is unchanged,
+/// or `req.take` is set. The resulting playlist is validated.
+///
+/// **Phase 0 stub:** always returns [`EditRejection::NotImplemented`].
+pub fn apply(
+    pl: &Playlist,
+    req: &EditRequest,
+    view: &HorizonView,
+) -> Result<Playlist, EditRejection> {
+    let _ = (pl, req, view);
+    Err(EditRejection::NotImplemented)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_stub_rejects() {
+        let pl = Playlist {
+            id: "p".into(),
+            revision: 1,
+            name: None,
+            loop_playlist: false,
+            items: vec![],
+        };
+        let view = HorizonView {
+            now_ns: 0,
+            frozen_until_ns: 0,
+            items: vec![],
+        };
+        let req = EditRequest {
+            if_match: Some(1),
+            take: false,
+            op: EditOp::Append { items: vec![] },
+        };
+        assert_eq!(apply(&pl, &req, &view), Err(EditRejection::NotImplemented));
+    }
 }

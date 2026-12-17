@@ -27,6 +27,7 @@ pub mod model;
 mod resolve;
 pub mod secret;
 pub mod timerange;
+mod window;
 
 pub use auth::{
     derive_service_id, AuthHeader, AuthMode, NoAuth, OscTokenConfig, OscTokenProvider,
@@ -39,6 +40,7 @@ pub use model::{
 };
 pub use secret::{redact_url, Secret};
 pub use timerange::{format_timestamp, parse_timestamp, TimeRange, TimeRangeError, NS_PER_SEC};
+pub use window::Preflight;
 
 // Re-export the shared contract types for convenience.
-pub use playout_core::{FlowFormat, MediaSegment, ResolvedClip};
+pub use playout_core::{FlowFormat, MediaSegment, ResolvedClip, ResolvedWindow, WindowRequest};

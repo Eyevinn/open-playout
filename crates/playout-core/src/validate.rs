@@ -128,8 +128,11 @@ mod tests {
                 flow_id: Uuid::from_u128(1),
                 audio_flows: vec![],
                 timerange: tr.into(),
+                live_edge: false,
             },
             scte35: vec![],
+            duration_ms: None,
+            on_overrun: None,
         }
     }
     fn pl(items: Vec<PlaylistItem>) -> Playlist {

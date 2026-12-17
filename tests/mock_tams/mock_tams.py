@@ -32,6 +32,7 @@ Faults (all switchable at runtime through POST /_admin/faults):
   deleted_segments: {"<id>": [idx]}    listed, but GET of the object -> 404 NoSuchKey (retention removed it)
   unlisted_segments: {"<id>": [idx]}   missing from the listing (a hole in the timeline)
   slow_ms: N / object_slow_ms: N       delay every API / object response
+  object_slow_flows: {"<id>": ms}      delay object responses of one flow only (S4b: the taken item's first segment arrives late)
   error_500: {"count": N, "scope": "api|objects|all"}   the next N matching requests -> 500
   token_service_fail_first: N          the next N /servicetoken calls -> 503 (flaky token service)
   token_service_slow_ms: N
@@ -41,6 +42,29 @@ Faults (all switchable at runtime through POST /_admin/faults):
         broken_next: paging headers advertise a next page which then fails with 500
   cross_origin_link: true              Link rel=next points to http://localhost:PORT (other origin) instead of 127.0.0.1
   primary_url_down: true               with presign.mirror, the first get_url returns 503 and the second works
+
+LIVE flows (M3). A flow with a `"live"` object publishes its (pre-generated, timeline-aligned) segments in real time:
+  {"id": ..., "segments_dir": "<manifest dir>", "epoch_s": 1000,
+   "live": {"initial_segments": 3,       # already published when the clock starts
+            "start": "boot" | "manual",  # "manual": the clock starts at POST /_admin/live/start (flow is empty until then)
+            "gap_at": [idx...],          # segment indices that are never published (a hole in the timeline)
+            "retention_s": null,         # segments ending more than this before the head are deleted (listing + object 404)
+            "longpoll": true,            # false = ignore newer_than / wait_ms (a gateway without long-poll support)
+            "max_wait_ms": 30000, "stop_after": null}}   # stop_after: stop publishing after N segments (flow closes)
+  Segment i (i >= initial) is published at clock + (i - initial + 1) * segment_secs, so the head (end of the newest
+  published segment) leads the start by `initial` segments and advances in real time. Listing extras:
+    newer_than=<ts>   only segments with timerange.start >= ts (pass the `end` of the last segment seen)
+    wait_ms=<n>       with nothing matching: hold the request until a matching segment is published or n ms passed (then `[]`)
+  The flow document carries `timerange`: `[<start>_` while the flow is live, `[<start>_<end>)` once stopped.
+  Admin (all take an optional {"flow": "<id>"}; default = the first live flow):
+    GET  /_admin/live            state: published, head_ns, paused, stopped, gaps
+    POST /_admin/live/start      start the clock (start = "manual")
+    POST /_admin/live/pause      {"secs": 8}  freeze publication for 8 s wall clock; the head then stays 8 s behind (starvation)
+    POST /_admin/live/gap        {"segments": 2}  the next 2 not yet published segments are never published
+    POST /_admin/live/stop       stop publishing for good; the flow's timerange is closed (live that stops)
+  Flow option `"report_ts_offset": false` mimics gateway 0.3.0 (ts_offset always `0:0`, no object_timerange): the
+  objects carry PTS on the flow timeline (see segmenter.py --align), a PTS wrap shows up as such in the object.
+  Request log entries carry `waited_ms` for held long-polls.
 """
 from __future__ import annotations
 
@@ -60,7 +84,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from taitime import NS, TimeRange, fmt_range, fmt_ts  # noqa: E402
+from taitime import NS, TimeRange, fmt_range, fmt_ts, parse_ts  # noqa: E402
 
 NS_UUID = uuid.UUID("6b3f0e0e-0a4c-4f0d-9c55-2f1f6c4f9a11")
 
@@ -91,7 +115,10 @@ class Flow:
             self.man = json.load(fh)
         self.dir = d
         self.segments = self.man["segments"]
-        if "epoch_s" in cfg and cfg.get("segments_dir"):
+        if "epoch_s" in cfg and cfg.get("segments_dir") and self.man.get("aligned"):
+            if int(cfg["epoch_s"]) * NS != self.man["segments"][0]["timerange_start_ns"]:
+                raise ValueError(f"flow {self.id}: epoch_s {cfg['epoch_s']} != the aligned manifest's epoch (media is stamped with its timeline)")
+        elif "epoch_s" in cfg and cfg.get("segments_dir"):
             # re-base the timeline on the requested epoch
             shift = int(cfg["epoch_s"]) * NS - self.man["segments"][0]["timerange_start_ns"]
             for s in self.segments:
@@ -99,8 +126,99 @@ class Flow:
         for s in self.segments:
             s["object_id"] = str(uuid.uuid5(NS_UUID, f"{self.id}/{s['index']}"))
         self.ids = {self.id} | ({self.video_id, self.audio_id} if self.multi else set())
+        self.report_ts_offset = bool(cfg.get("report_ts_offset", True))
+        self.live = cfg.get("live")
+        if self.live is not None:
+            lv = {"initial_segments": 3, "start": "boot", "gap_at": [], "retention_s": None, "longpoll": True,
+                  "max_wait_ms": 30000, "stop_after": None, **self.live}
+            self.live = lv
+            self.seg_ns = self.segments[0]["duration_ns"]
+            self.gaps = set(lv["gap_at"])
+            self.pauses = []          # [start, end] monotonic wall intervals
+            self.t0 = time.monotonic() if lv["start"] == "boot" else None
+            self.stopped_at = None    # published count at stop
+            self.lock = threading.Lock()
+
+    # ---- live clock
+    def _elapsed(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self.t0 is None:
+            return None
+        e = now - self.t0
+        for a, b in self.pauses:
+            e -= max(0.0, min(now, b) - a)
+        return max(e, 0.0)
+
+    def published_count(self, now=None):
+        if self.live is None:
+            return len(self.segments)
+        with self.lock:
+            if self.stopped_at is not None:
+                return self.stopped_at
+            el = self._elapsed(now)
+            if el is None:
+                return 0
+            n = self.live["initial_segments"] + int(el / (self.seg_ns / NS))
+            if self.live["stop_after"] is not None:
+                n = min(n, int(self.live["stop_after"]))
+            return min(n, len(self.segments))
+
+    def visible(self, idx, now=None):
+        """Is segment `idx` currently listed / fetchable?"""
+        if self.live is None:
+            return True
+        n = self.published_count(now)
+        if idx >= n or idx in self.gaps:
+            return False
+        r = self.live["retention_s"]
+        if r is not None:
+            head_end = self.segments[n - 1]["timerange_start_ns"] + self.segments[n - 1]["duration_ns"]
+            s = self.segments[idx]
+            if s["timerange_start_ns"] + s["duration_ns"] < head_end - int(float(r) * NS):
+                return False
+        return True
+
+    def live_state(self):
+        n = self.published_count()
+        head = None
+        if n:
+            s = self.segments[n - 1]
+            head = s["timerange_start_ns"] + s["duration_ns"]
+        now = time.monotonic()
+        with self.lock:
+            paused = any(a <= now < b for a, b in self.pauses)
+            stopped = self.stopped_at is not None or (self.live["stop_after"] is not None and n >= int(self.live["stop_after"]))
+            started = self.t0 is not None
+        return {"flow": self.id, "started": started, "published": n, "total": len(self.segments), "head_ns": head,
+                "paused": paused, "stopped": stopped, "gaps": sorted(self.gaps), "segment_ns": self.seg_ns}
+
+    def next_publish_in(self):
+        """Seconds until the next segment is published (None: stopped / exhausted / not started)."""
+        with self.lock:
+            if self.t0 is None or self.stopped_at is not None:
+                return None
+        n = self.published_count()
+        if n >= len(self.segments) or (self.live["stop_after"] is not None and n >= int(self.live["stop_after"])):
+            return None
+        now = time.monotonic()
+        with self.lock:
+            if any(a <= now < b for a, b in self.pauses):
+                return max(max(b for a, b in self.pauses if a <= now < b) - now, 0) + 0.05
+            el = self._elapsed(now)
+        return max((n - self.live["initial_segments"] + 1) * self.seg_ns / NS - el, 0.0) + 0.001
 
     def doc(self, which: str) -> dict:
+        d = self._doc(which)
+        if self.live is not None:
+            st = self.live_state()
+            a = self.segments[0]["timerange_start_ns"]
+            if st["stopped"] and st["head_ns"] is not None:
+                d["timerange"] = fmt_range(a, st["head_ns"])
+            else:
+                d["timerange"] = f"[{fmt_ts(a)}_"
+        return d
+
+    def _doc(self, which: str) -> dict:
         m = self.man
         rate = {"numerator": m["frame_rate"][0], "denominator": m["frame_rate"][1]}
         base = {"source_id": str(uuid.uuid5(NS_UUID, which + "/source")), "generation": 0, "label": self.label,
@@ -220,7 +338,7 @@ def _flow_segments(st: State, f: Flow, tr: TimeRange | None):
     out = []
     unl = set((st.faults.get("unlisted_segments") or {}).get(f.id, []))
     for s in f.segments:
-        if s["index"] in unl:
+        if s["index"] in unl or not f.visible(s["index"]):
             continue
         a, b = s["timerange_start_ns"], s["timerange_start_ns"] + s["duration_ns"]
         if tr is None or tr.overlaps(a, b):
@@ -264,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
         ent = {"t": round(time.time(), 3), "method": self.command, "path": self.path.split("?")[0],
                "query": urlparse(self.path).query, "host": h.get("Host", ""), "auth": auth, "kind": kind,
                "status": getattr(self, "_status", None)}
+        if getattr(self, "_waited", None) is not None:
+            ent["waited_ms"] = self._waited
         with self.st.lock:
             self.st.log.append(ent)
             if len(self.st.log) > 20000:
@@ -274,6 +394,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._status = None
+        self._waited = None
         super().handle_one_request()
 
     def do_HEAD(self):
@@ -340,6 +461,8 @@ class Handler(BaseHTTPRequestHandler):
             with st.lock:
                 st.sat_epoch += 1
             return self._send(200, {"revoked": True})
+        if p.startswith("/_admin/live"):
+            return self._admin_live(p, q)
         if p == "/_admin/reset" and self.command == "POST":
             with st.lock:
                 st.faults = dict(st.cfg.get("faults", {}))
@@ -347,6 +470,43 @@ class Handler(BaseHTTPRequestHandler):
                 st.log.clear()
             return self._send(200, {"reset": True})
         return self._send(404, {"message": "unknown admin endpoint"})
+
+    def _admin_live(self, p, q):
+        st = self.st
+        try:
+            body = json.loads(self._body() or b"{}") if self.command == "POST" else {}
+        except ValueError:
+            return self._send(400, {"message": "bad json"})
+        live = [f for f in st.flows if f.live is not None]
+        fid = body.get("flow") or q.get("flow")
+        f = next((x for x in live if fid in (None, x.id)), None)
+        if f is None:
+            return self._send(404, {"message": "no such live flow"})
+        sub = p[len("/_admin/live"):].strip("/")
+        if sub == "" and self.command == "GET":
+            return self._send(200, [x.live_state() for x in live] if not fid else f.live_state())
+        if self.command != "POST":
+            return self._send(405, {"message": "POST only"})
+        now = time.monotonic()
+        with f.lock:
+            if sub == "start":
+                if f.t0 is None:
+                    f.t0 = now
+            elif sub == "pause":
+                f.pauses.append([now, now + float(body.get("secs", 8))])
+            elif sub == "stop":
+                pass
+            elif sub != "gap":
+                return self._send(404, {"message": "unknown live admin endpoint"})
+        if sub == "stop":
+            n = f.published_count()
+            with f.lock:
+                f.stopped_at = n
+        elif sub == "gap":
+            n = f.published_count()
+            with f.lock:
+                f.gaps.update(range(n, n + int(body.get("segments", 1))))
+        return self._send(200, f.live_state())
 
     # ---- token service (osc mode)
     def _servicetoken(self):
@@ -458,7 +618,31 @@ class Handler(BaseHTTPRequestHandler):
         with st.lock:
             st.stats["listings"] += 1
             st.stats["listings_by_flow"][f.id] = st.stats["listings_by_flow"].get(f.id, 0) + 1
-        segs = [] if (st.fault_hit("flow_empty", fid) or st.fault_hit("flow_empty", f.id)) else _flow_segments(st, f, tr)
+        newer = None
+        wait_ms = 0
+        if f.live is not None and f.live["longpoll"]:
+            try:
+                if q.get("newer_than"):
+                    newer = parse_ts(q["newer_than"])
+                wait_ms = min(int(q.get("wait_ms") or 0), int(f.live["max_wait_ms"]))
+            except ValueError:
+                return self._send(400, {"message": "bad newer_than / wait_ms"})
+
+        def listing():
+            if st.fault_hit("flow_empty", fid) or st.fault_hit("flow_empty", f.id):
+                return []
+            r = _flow_segments(st, f, tr)
+            return [x for x in r if x["timerange_start_ns"] >= newer] if newer is not None else r
+
+        segs = listing()
+        if not segs and wait_ms > 0:  # long-poll: hold until something newer is published (or the wait runs out)
+            t_end = time.monotonic() + wait_ms / 1000
+            t_in = time.monotonic()
+            while not segs and time.monotonic() < t_end:
+                nxt = f.next_publish_in()
+                time.sleep(min(0.02 if nxt is None else max(nxt, 0.005), 0.1, max(t_end - time.monotonic(), 0)))
+                segs = listing()
+            self._waited = int((time.monotonic() - t_in) * 1000)
         segs.sort(key=lambda s: s["timerange_start_ns"], reverse=rev)
         tl = st.faults.get("truncated_listing")
         page = q.get("page")
@@ -492,10 +676,11 @@ class Handler(BaseHTTPRequestHandler):
             urls = [{"url": st.presign_url(f"/objects/{s['object_id']}", expired), "label": "mock-store", "presigned": True}]
             if st.presign["mirror"]:
                 urls.append({"url": st.presign_url(f"/mirror/{s['object_id']}", expired), "label": "mock-mirror", "presigned": True})
-            it = {"object_id": s["object_id"], "timerange": fmt_range(a, e), "ts_offset": fmt_ts(a - s["object_start_ns"]),
+            tso = fmt_ts(a - s["object_start_ns"]) if f.report_ts_offset else "0:0"
+            it = {"object_id": s["object_id"], "timerange": fmt_range(a, e), "ts_offset": tso,
                   "last_duration": fmt_ts(s["duration_ns"]), "sample_offset": 0, "sample_count": s["frames"],
                   "key_frame_count": s["key_frames"], "get_urls": urls}
-            if inc_obj:
+            if inc_obj and f.report_ts_offset:
                 it["object_timerange"] = fmt_range(s["object_start_ns"], s["object_start_ns"] + s["duration_ns"])
             items.append(it)
         headers = {"X-Paging-Limit": str(limit)}
@@ -533,6 +718,10 @@ class Handler(BaseHTTPRequestHandler):
         oid = p.rsplit("/", 1)[1]
         if st.faults.get("object_slow_ms"):
             time.sleep(st.faults["object_slow_ms"] / 1000)
+        ent0 = st.objects.get(oid)
+        slow = (st.faults.get("object_slow_flows") or {}).get(ent0[0].id) if ent0 else None
+        if slow:
+            time.sleep(float(slow) / 1000)
         if p.startswith("/objects/") and st.presign["mirror"] and st.fault_hit("primary_url_down"):
             return self._send(503, "<Error><Code>ServiceUnavailable</Code></Error>", "application/xml")
         if self._maybe_fail("objects"):
@@ -541,6 +730,9 @@ class Handler(BaseHTTPRequestHandler):
         if not ent:
             return self._send(404, "<Error><Code>NoSuchKey</Code></Error>", "application/xml")
         f, s = ent
+        if not f.visible(s["index"]):
+            return self._send(404, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>",
+                              "application/xml")
         if s["index"] in (st.faults.get("deleted_segments") or {}).get(f.id, []):
             return self._send(404, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>",
                               "application/xml")

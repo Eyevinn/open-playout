@@ -70,6 +70,9 @@ pub struct Flow {
     pub container: Option<String>,
     pub essence: EssenceParameters,
     pub collection: Vec<CollectionMember>,
+    /// The flow's own `timerange` metadata when the store reports one (gateway 0.3.0 may
+    /// not). An end bound means the flow is closed (no more segments will be appended).
+    pub timerange: Option<TimeRange>,
 }
 
 fn u32_of(v: &Value) -> Option<u32> {
@@ -124,6 +127,10 @@ impl Flow {
             container: nonempty_str(v.get("container")),
             essence,
             collection,
+            timerange: v
+                .get("timerange")
+                .and_then(Value::as_str)
+                .and_then(|t| t.parse::<TimeRange>().ok()),
         })
     }
 }

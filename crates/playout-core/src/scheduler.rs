@@ -34,8 +34,10 @@
 //! decides *when* `Resolve` is requested; short items simply cause several slots to be requested
 //! at once.
 
-use crate::edit::FrozenHorizon;
-use crate::{Playlist, PlaylistError};
+use crate::edit::{EditRejection, EditRequest, FrozenHorizon};
+use crate::grid::FrameRate;
+use crate::scte35::{CueDecision, SpliceKind};
+use crate::{OverrunPolicy, Playlist, PlaylistError, ResolvedWindow, WindowRequest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -46,6 +48,25 @@ pub enum FillPolicy {
     NominalDuration,
     /// Fill for a fixed duration in ns. `Fixed(0)` means skip without any fill.
     Fixed(i64),
+}
+
+/// Global default for hard-timed items; a per-item `on_overrun` overrides it.
+pub type HardTimePolicy = OverrunPolicy;
+
+/// SCTE-35 settings of the scheduler (M3). `None` in [`SchedulerConfig::scte35`] = no cues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scte35Config {
+    /// Send each cue this long before its splice point. Default 6 s; must be within 5..=8 s and
+    /// strictly below the frozen horizon, so cues are only ever sent for frozen items.
+    pub preroll_ns: i64,
+}
+
+impl Default for Scte35Config {
+    fn default() -> Self {
+        Self {
+            preroll_ns: 6_000_000_000,
+        }
+    }
 }
 
 /// Scheduler tuning. All times are nanoseconds.
@@ -59,6 +80,22 @@ pub struct SchedulerConfig {
     pub fill: FillPolicy,
     /// Frozen horizon used by [`Scheduler::editability`]. Default 10 s.
     pub horizon: FrozenHorizon,
+    /// Program frame rate `(num, den)`; every `at_ns` in decisions is snapped to this grid. Default 25/1.
+    pub frame_rate: FrameRate,
+    /// Global hard-time overrun policy. Default [`OverrunPolicy::Cut`].
+    pub hard_time: HardTimePolicy,
+    /// Resolve at most this far beyond the playhead (live sliding window). Default 20 s.
+    pub window_ahead_ns: i64,
+    /// Request the next window when less than this remains ahead. Default 10 s.
+    pub window_refill_ns: i64,
+    /// Live start / resync position is `head - live_delay`. Default 6 s.
+    pub live_delay_ns: i64,
+    /// Starved longer than this: jump to `head - live_delay` when segments return. Default 4 s.
+    pub live_resync_ns: i64,
+    /// A take waits at most this long for the first frame before black fill. Default 3 s.
+    pub take_timeout_ns: i64,
+    /// SCTE-35 injection; `None` (default) disables cue derivation.
+    pub scte35: Option<Scte35Config>,
 }
 
 impl Default for SchedulerConfig {
@@ -68,7 +105,37 @@ impl Default for SchedulerConfig {
             max_lookahead: 2,
             fill: FillPolicy::NominalDuration,
             horizon: FrozenHorizon::default(),
+            frame_rate: (25, 1),
+            hard_time: OverrunPolicy::Cut,
+            window_ahead_ns: 20_000_000_000,
+            window_refill_ns: 10_000_000_000,
+            live_delay_ns: 6_000_000_000,
+            live_resync_ns: 4_000_000_000,
+            take_timeout_ns: 3_000_000_000,
+            scte35: None,
         }
+    }
+}
+
+impl SchedulerConfig {
+    /// Startup invariants: non-zero frame rate; SCTE-35 pre-roll within 5..=8 s and strictly below the
+    /// frozen horizon; window refill not larger than the window. Returns a human-readable reason.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.frame_rate.0 == 0 || self.frame_rate.1 == 0 {
+            return Err("frame_rate must be non-zero".into());
+        }
+        if self.window_refill_ns > self.window_ahead_ns {
+            return Err("window_refill must not exceed window_ahead".into());
+        }
+        if let Some(c) = self.scte35 {
+            if !(5_000_000_000..=8_000_000_000).contains(&c.preroll_ns) {
+                return Err("scte35 preroll must be within 5..=8 s".into());
+            }
+            if c.preroll_ns >= self.horizon.duration_ns {
+                return Err("scte35 preroll must be below the frozen horizon".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +159,36 @@ pub enum SkipReason {
     NotReadyInTime,
     /// The item resolved to zero (or negative) duration.
     ZeroDuration,
+    /// Jumped over by a take of a later item.
+    Taken,
+    /// Hard-timed item whose whole time span was already past when loaded (or policy `skip_next`).
+    HardTimePassed,
+}
+
+/// Why the on-air item was cut or truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutReason {
+    /// Explicit take of another item.
+    Take,
+    /// Explicit cut.
+    Cut,
+    /// The next item is hard-timed and the on-air item overran it.
+    HardTime,
+    /// Edit with `take: true` cut to the first changed frozen item.
+    EditTake,
+}
+
+/// Result of a [`WindowRequest`], reported via [`Event::WindowResolved`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowOutcome {
+    /// Segments found (possibly none yet for a live flow).
+    Ready(ResolvedWindow),
+    /// Resolution failed (message must not contain secrets).
+    Failed {
+        /// Human-readable reason.
+        reason: String,
+    },
 }
 
 /// Why the playlist stopped.
@@ -119,7 +216,7 @@ pub enum ResolveOutcome {
 }
 
 /// Input to the state machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Begin playback at the given playlist item index (ignored unless idle).
     Start {
@@ -137,10 +234,47 @@ pub enum Event {
     },
     /// Stop playback.
     Stop,
+    /// Apply an edit (M3). Answered with [`Decision::EditApplied`] or [`Decision::EditRejected`].
+    Edit {
+        /// Correlates the answer; chosen by the caller.
+        request_id: u64,
+        /// The edit.
+        request: EditRequest,
+    },
+    /// Put `item_id` on air as soon as its first frame is ready (M3).
+    Take {
+        /// Correlates the answer.
+        request_id: u64,
+        /// Item to take.
+        item_id: String,
+        /// Required playlist revision, if any.
+        if_match: Option<u64>,
+    },
+    /// End the on-air item now; the next item starts (M3).
+    Cut {
+        /// Correlates the answer.
+        request_id: u64,
+        /// Required playlist revision, if any.
+        if_match: Option<u64>,
+    },
+    /// A [`Decision::ResolveWindow`] finished (M3).
+    WindowResolved {
+        /// Sequence number of the slot the window belongs to.
+        seq: u64,
+        /// The outcome.
+        outcome: WindowOutcome,
+    },
+    /// Engine feedback: the slot's first frame is on air at `at_ns`. Only used for drift logging.
+    OnAir {
+        /// Slot sequence number.
+        seq: u64,
+        /// Measured time on the timeline, ns.
+        at_ns: i64,
+    },
 }
 
 /// Output of the state machine. All `at_ns` are scheduled timeline times, not "now".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Decision {
     /// Start resolving / pre-rolling this slot; it is needed by `needed_by_ns`.
     Resolve {
@@ -196,6 +330,121 @@ pub enum Decision {
         at_ns: i64,
         /// Number of completed passes (1 for the first wrap).
         iteration: u64,
+    },
+    // ---- M3 additions (emitted once the corresponding scheduler slice lands) ----
+    /// Resolve a sliding window of a slot's flow (live items and lazy resolution).
+    ResolveWindow {
+        /// Slot the window belongs to.
+        slot: SlotRef,
+        /// What to resolve.
+        window: WindowRequest,
+    },
+    /// An outstanding window request is no longer needed.
+    CancelResolve {
+        /// Slot sequence number.
+        seq: u64,
+    },
+    /// End the on-air slot at `at_ns` (frame aligned) and go to the next scheduled one.
+    CutTo {
+        /// Slot being cut.
+        slot: SlotRef,
+        /// Cut time.
+        at_ns: i64,
+        /// Why.
+        reason: CutReason,
+    },
+    /// The on-air slot now ends at `new_end_ns` instead of its previous end.
+    ItemTruncated {
+        /// Slot.
+        slot: SlotRef,
+        /// New end.
+        new_end_ns: i64,
+        /// Why.
+        reason: CutReason,
+    },
+    /// A hard-timed item could not start on time (previous item ran over under policy `extend`, or loaded late).
+    HardTimeMissed {
+        /// The hard-timed slot.
+        slot: SlotRef,
+        /// Planned hard time.
+        planned_ns: i64,
+        /// Actual start.
+        actual_ns: i64,
+    },
+    /// A take did not become ready within `take_timeout`; black fill covers until it is.
+    TakeTimedOut {
+        /// Slot being taken.
+        slot: SlotRef,
+        /// Time of the timeout.
+        at_ns: i64,
+    },
+    /// A live item's flow head is behind the playhead; fill runs while it stays behind.
+    LiveStarved {
+        /// Slot.
+        slot: SlotRef,
+        /// Time.
+        at_ns: i64,
+        /// How far the head is behind the playhead.
+        behind_ns: i64,
+    },
+    /// Segments returned within the resync limit; playback continues in place.
+    LiveResumed {
+        /// Slot.
+        slot: SlotRef,
+        /// Time.
+        at_ns: i64,
+    },
+    /// Starved longer than `live_resync`: the playhead jumped to `head - live_delay`.
+    LiveResynced {
+        /// Slot.
+        slot: SlotRef,
+        /// Time.
+        at_ns: i64,
+        /// Flow time skipped.
+        skipped_ns: i64,
+    },
+    /// An edit/take/cut was applied.
+    EditApplied {
+        /// Request id from the event.
+        request_id: u64,
+        /// New (or unchanged, for take/cut) revision.
+        revision: u64,
+        /// Items starting before this time are frozen.
+        frozen_until_ns: i64,
+    },
+    /// An edit/take/cut was rejected; nothing changed.
+    EditRejected {
+        /// Request id from the event.
+        request_id: u64,
+        /// Reason.
+        rejection: EditRejection,
+    },
+    /// Send this SCTE-35 cue: inject the section at `cue.send_by_ns`.
+    Cue(CueDecision),
+    /// Send a cancel section for a cue sent earlier (its item was removed by take/cut).
+    CueCancel {
+        /// Event id to cancel.
+        event_id: u32,
+        /// Kind of the original cue (selects `splice_insert` vs `time_signal` cancel encoding).
+        kind: SpliceKind,
+        /// Send before this time (before the original splice point).
+        send_by_ns: i64,
+    },
+    /// A cue could not be sent in time and was dropped.
+    CueMissed {
+        /// Event id.
+        event_id: u32,
+        /// Owning item.
+        item_id: String,
+        /// Splice point.
+        at_ns: i64,
+        /// Lead time that remained.
+        lead_ns: i64,
+    },
+    /// Force an IDR frame at this timeline time (splice point or item start with cues).
+    ForceIdr {
+        /// Frame-aligned timeline time.
+        at_ns: i64,
     },
     /// No more items will play.
     PlaylistEnded {
@@ -454,8 +703,27 @@ impl Scheduler {
                     out.push(Decision::Stopped { at_ns: now });
                 }
             }
+            // M3 stubs: edits are rejected until the scheduler slice lands; feedback is ignored.
+            Event::Edit { request_id, .. }
+            | Event::Take { request_id, .. }
+            | Event::Cut { request_id, .. } => out.push(Decision::EditRejected {
+                request_id,
+                rejection: EditRejection::NotImplemented,
+            }),
+            Event::WindowResolved { .. } | Event::OnAir { .. } => {}
         }
         out
+    }
+
+    /// Earliest clock time at which the caller must call [`handle`](Self::handle) again (with
+    /// `Event::Tick`) even if no command or resolution arrives: the minimum of the next
+    /// transition and the next resolve request. M3 adds next window, cue and hard-time deadlines.
+    /// `None` = sleep until an event arrives.
+    pub fn next_wake_ns(&self) -> Option<i64> {
+        match (self.next_transition_ns(), self.next_resolve_due_ns()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Expected timeline from the current slot (inclusive) for up to `max_items` entries,

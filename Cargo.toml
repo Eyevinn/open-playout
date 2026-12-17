@@ -24,3 +24,4 @@ gstreamer-pbutils = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 gstreamer-webrtc = "0.23"
 gstreamer-sdp = "0.23"
+axum = "0.8"

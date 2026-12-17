@@ -12,7 +12,8 @@
 //! instead of stopping the process.
 //!
 //! Extension points for later milestones (not implemented here): SCTE-35 goes on
-//! `mpegtsmux` (`scte-35-pid`) plus a force-key-unit event on the video encoder; a WHEP
+//! `mpegtsmux` (`scte-35-pid`) plus a force-key-unit event on the video encoder (exact API
+//! calls, measured accuracy and pitfalls: `crates/playout-pipeline/SPIKE-M3.md`); a WHEP
 //! monitor branch tees off after the muxer.
 
 use crate::format::ProgramFormat;

@@ -1,0 +1,1189 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Open Playout control API",
+    "version": "0.1.0",
+    "description": "Live playlist control. Errors are application/problem+json with a stable `code`. If CONTROL_API_TOKEN is set every control route needs `Authorization: Bearer <token>`; /health, /ready, /version and /openapi.json are open. Bodies are limited to 1 MiB. Hand-maintained; a test asserts that every route and error code is documented."
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/playlist": {
+      "get": {
+        "summary": "Current playlist",
+        "operationId": "getPlaylist",
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "The playlist; ETag is the revision.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Playlist"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace the playlist (frozen prefix must be unchanged unless take)",
+        "operationId": "putPlaylist",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "take",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Playlist"
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Applied. New ETag carries the new revision.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditApplied"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_json",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict {current_revision} | item_gone {item_id}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "frozen_horizon {item_ids, frozen_until_ns} | invalid_playlist {message} | format_mismatch {item_id, detail} | unsupported {item_id, feature}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required: If-Match missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Apply one edit operation",
+        "operationId": "patchPlaylist",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditOp"
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Applied. New ETag carries the new revision.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditApplied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown_item {item_id}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_json",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict {current_revision} | item_gone {item_id}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "frozen_horizon {item_ids, frozen_until_ns} | invalid_playlist {message} | format_mismatch {item_id, detail} | unsupported {item_id, feature}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required: If-Match missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/take": {
+      "post": {
+        "summary": "Put an item on air now (items in between are skipped)",
+        "operationId": "take",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "Revision; alternatively `if_match` in the body. One of them is required (428).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "item_id"
+                ],
+                "properties": {
+                  "item_id": {
+                    "type": "string"
+                  },
+                  "if_match": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted; the item goes on air at expected_at_ns (frame aligned).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditApplied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown_item {item_id}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict {current_revision} | item_gone {item_id}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/cut": {
+      "post": {
+        "summary": "End the on-air item now; the next item starts",
+        "operationId": "cut",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Current playlist revision, quoted as in the ETag, e.g. \"7\". Missing: 428 precondition_required.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditApplied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "revision_conflict {current_revision}",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "summary": "On-air, next, frozen horizon, timeline origin, live head lag, pending cues",
+        "operationId": "getStatus",
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Status snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "Scheduler/status events with id greater than `since` (ring buffer of 1000)",
+        "operationId": "getEvents",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large: body over 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not_implemented (Phase 0 skeleton only)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_ready: pipeline not running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Events, ids monotonic.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/StatusEvent"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "operationId": "getOpenapi",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Liveness",
+        "operationId": "getHealth",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Alive"
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Readiness",
+        "operationId": "getReady",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready"
+          },
+          "503": {
+            "description": "not_ready",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/version": {
+      "get": {
+        "summary": "Version",
+        "operationId": "getVersion",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Name and version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "example": "https://open-playout/errors/revision_conflict"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "invalid_json",
+              "unauthorized",
+              "revision_conflict",
+              "item_gone",
+              "payload_too_large",
+              "precondition_required",
+              "frozen_horizon",
+              "invalid_playlist",
+              "format_mismatch",
+              "unsupported",
+              "unknown_item",
+              "not_implemented",
+              "not_ready"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "current_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "revision_conflict"
+          },
+          "item_id": {
+            "type": "string",
+            "description": "item_gone, format_mismatch, unsupported, unknown_item"
+          },
+          "item_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "frozen_horizon"
+          },
+          "frozen_until_ns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "frozen_horizon"
+          },
+          "message": {
+            "type": "string",
+            "description": "invalid_playlist"
+          },
+          "feature": {
+            "type": "string",
+            "description": "unsupported, e.g. audio_flows"
+          }
+        }
+      },
+      "Playlist": {
+        "type": "object",
+        "required": [
+          "id",
+          "items"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Set by the server; ignored on PUT."
+          },
+          "name": {
+            "type": "string",
+            "nullable": true
+          },
+          "loop": {
+            "type": "boolean",
+            "default": false
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlaylistItem"
+            }
+          }
+        }
+      },
+      "PlaylistItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "tams"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "nullable": true
+          },
+          "start_time": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Hard start time (RFC 3339); rejected in looping playlists."
+          },
+          "tams": {
+            "$ref": "#/components/schemas/TamsRef"
+          },
+          "scte35": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scte35Cue"
+            }
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Time budget; required for live items."
+          },
+          "on_overrun": {
+            "type": "string",
+            "enum": [
+              "cut",
+              "extend",
+              "skip_next"
+            ],
+            "nullable": true,
+            "description": "Only with start_time; overrides the global policy."
+          }
+        }
+      },
+      "TamsRef": {
+        "type": "object",
+        "required": [
+          "store",
+          "flow_id",
+          "timerange"
+        ],
+        "properties": {
+          "store": {
+            "type": "string",
+            "format": "uri"
+          },
+          "flow_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "audio_flows": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Unsupported in M3 (422 unsupported)."
+          },
+          "timerange": {
+            "type": "string",
+            "example": "[0:0_10:0)",
+            "description": "TAMS timerange; open end allowed for live items."
+          },
+          "live_edge": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "Scte35Cue": {
+        "type": "object",
+        "required": [
+          "type",
+          "event_id",
+          "anchor",
+          "offset_ms"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "splice_out",
+              "splice_in",
+              "time_signal"
+            ]
+          },
+          "event_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "anchor": {
+            "type": "string",
+            "enum": [
+              "item_start",
+              "item_end"
+            ]
+          },
+          "offset_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "auto_return": {
+            "type": "boolean",
+            "description": "splice_out only"
+          },
+          "segmentation_type_id": {
+            "type": "integer",
+            "description": "time_signal only, e.g. 52 (0x34) / 53 (0x35)"
+          },
+          "upid": {
+            "type": "string",
+            "nullable": true,
+            "description": "time_signal only; encoded as UPID type 0x0F (URI), at most 200 bytes"
+          }
+        }
+      },
+      "EditOp": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "description": "One edit operation; `take` cuts to the first changed frozen item.",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "insert",
+              "remove",
+              "replace_item",
+              "append"
+            ]
+          },
+          "take": {
+            "type": "boolean",
+            "default": false
+          },
+          "at": {
+            "type": "object",
+            "description": "insert: {\"before\":id} | {\"after\":id} | {\"index\":n}"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlaylistItem"
+            },
+            "description": "insert, append"
+          },
+          "item_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "remove"
+          },
+          "item_id": {
+            "type": "string",
+            "description": "replace_item"
+          },
+          "item": {
+            "$ref": "#/components/schemas/PlaylistItem"
+          }
+        }
+      },
+      "EditEffect": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "took",
+              "cut",
+              "none"
+            ]
+          },
+          "item_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "expected_at_ns": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          }
+        }
+      },
+      "EditApplied": {
+        "type": "object",
+        "required": [
+          "revision",
+          "frozen_until_ns",
+          "effects",
+          "unverified_items"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "frozen_until_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "effects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EditEffect"
+            }
+          },
+          "unverified_items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Pre-flight result unknown (network/token/5xx); edit applied anyway."
+          }
+        }
+      },
+      "ControlView": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "on_air": {
+            "type": "object",
+            "nullable": true
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "frozen_until_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "now_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "timeline_origin_unix_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "live_head_lag_ns": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "pending_cues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "taking": {
+            "type": "object",
+            "nullable": true
+          }
+        }
+      },
+      "StatusEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "at_ns",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "at_ns": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "detail": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}

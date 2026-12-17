@@ -14,8 +14,11 @@ fn item(id: &str, secs: i64) -> PlaylistItem {
             flow_id: Uuid::from_u128(1),
             audio_flows: vec![],
             timerange: format!("[0:0_{secs}:0)"),
+            live_edge: false,
         },
         scte35: vec![],
+        duration_ms: None,
+        on_overrun: None,
     }
 }
 
@@ -41,6 +44,7 @@ fn cfg() -> SchedulerConfig {
         horizon: FrozenHorizon {
             duration_ns: 10 * S,
         },
+        ..SchedulerConfig::default()
     }
 }
 
@@ -725,4 +729,55 @@ fn prop_resolve_requested_before_start_and_only_once() {
             }
         }
     }
+}
+
+#[test]
+fn config_validation_enforces_preroll_invariants() {
+    assert!(SchedulerConfig::default().validate().is_ok());
+    let ok = SchedulerConfig {
+        scte35: Some(crate::scheduler::Scte35Config::default()),
+        ..SchedulerConfig::default()
+    };
+    assert!(ok.validate().is_ok());
+    let too_long = SchedulerConfig {
+        scte35: Some(crate::scheduler::Scte35Config { preroll_ns: 12 * S }),
+        ..SchedulerConfig::default()
+    };
+    assert!(too_long.validate().is_err());
+    let not_below_horizon = SchedulerConfig {
+        scte35: Some(crate::scheduler::Scte35Config { preroll_ns: 8 * S }),
+        horizon: FrozenHorizon { duration_ns: 8 * S },
+        ..SchedulerConfig::default()
+    };
+    assert!(not_below_horizon.validate().is_err());
+}
+
+#[test]
+fn m3_events_are_stubbed_safely() {
+    let mut s = Scheduler::new(playlist(&[10, 10], false), cfg()).unwrap();
+    let d = s.handle(
+        0,
+        Event::Cut {
+            request_id: 9,
+            if_match: None,
+        },
+    );
+    assert_eq!(
+        d,
+        vec![Decision::EditRejected {
+            request_id: 9,
+            rejection: crate::edit::EditRejection::NotImplemented
+        }]
+    );
+    assert!(s.handle(0, Event::OnAir { seq: 0, at_ns: 0 }).is_empty());
+}
+
+#[test]
+fn next_wake_is_min_of_transition_and_resolve() {
+    let mut s = Scheduler::new(playlist(&[10, 10], false), cfg()).unwrap();
+    assert_eq!(s.next_wake_ns(), None);
+    s.handle(0, Event::Start { index: 0 });
+    s.handle(0, ready(0));
+    let w = s.next_wake_ns().unwrap();
+    assert!(Some(w) <= s.next_transition_ns());
 }

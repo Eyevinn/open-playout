@@ -51,8 +51,11 @@ fn item(store: &str, flow: &str, tr: &str) -> PlaylistItem {
             flow_id: fid(flow),
             audio_flows: vec![],
             timerange: tr.into(),
+            live_edge: false,
         },
         scte35: vec![],
+        duration_ms: None,
+        on_overrun: None,
     }
 }
 

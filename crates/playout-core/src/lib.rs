@@ -6,9 +6,13 @@
 //! * [`scheduler`]: the sequential playback state machine (clock and events in, decisions out),
 //!   including the frozen-horizon calculation (ADR 0001 §12).
 //! * [`scte35`]: cue helpers and absolute cue positioning (ADR 0001 §13, modelled only in M2).
-//! * [`edit`]: inert M3 types (edit operations, frozen horizon configuration).
+//! * [`edit`]: live playlist edits (operations, rejection reasons, pure `apply`).
+//! * [`grid`]: exact frame-grid arithmetic.
+//! * [`control`]: data types shared by the control surface (pipeline driver and HTTP server).
 
+pub mod control;
 pub mod edit;
+pub mod grid;
 pub mod scheduler;
 pub mod scte35;
 pub mod timerange;
@@ -98,7 +102,7 @@ pub enum PlaylistError {
 }
 
 /// Reference to media in a TAMS store (Time-addressable Media Store).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TamsRef {
     /// Base URL of the TAMS service, e.g. <https://tams.example.com>
     pub store: String,
@@ -109,10 +113,26 @@ pub struct TamsRef {
     pub audio_flows: Vec<Uuid>,
     /// TAMS timerange string, e.g. "[0:0_10:0)". Validated in playout-core via
     /// [`timerange`]; fully resolved against the store in tams-client.
+    ///
+    /// For a live (growing) flow the end may be open, e.g. `"[1700000000:0_"`; see
+    /// [`is_live`](Self::is_live).
     pub timerange: String,
+    /// Follow the live edge of the flow: the item starts at `head - live_delay` instead of at
+    /// the timerange start (M3). Requires [`PlaylistItem::duration_ms`].
+    #[serde(default)]
+    pub live_edge: bool,
 }
 
 impl TamsRef {
+    /// Whether this reference points at a growing flow: `live_edge` is set or the timerange has
+    /// an open end. Unparseable timeranges are not live (validation reports them).
+    pub fn is_live(&self) -> bool {
+        self.live_edge
+            || timerange::TimeRange::parse(&self.timerange)
+                .map(|r| r.end_ns.is_none())
+                .unwrap_or(false)
+    }
+
     /// Parse `timerange` into exact half-open `[start, end)` TAI nanoseconds.
     /// Requires both bounds; does not check `end > start` (see [`Playlist::validate`]).
     pub fn range_ns(&self) -> Result<(i64, i64), timerange::TimeRangeError> {
@@ -160,7 +180,21 @@ pub enum Scte35Cue {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// What to do when a hard-timed item (`start_time`) is reached while the previous item still plays,
+/// or ends before the hard time (ADR 0001 §12).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrunPolicy {
+    /// Cut the previous item at the hard time (default).
+    #[default]
+    Cut,
+    /// Let the previous item finish; the hard-timed item starts late (`HardTimeMissed`).
+    Extend,
+    /// Keep the previous item and skip the hard-timed item.
+    SkipNext,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct PlaylistItem {
     pub id: String,
     #[serde(default)]
@@ -171,6 +205,13 @@ pub struct PlaylistItem {
     pub tams: TamsRef,
     #[serde(default)]
     pub scte35: Vec<Scte35Cue>,
+    /// Time budget of the item in ms. Required for live items (open-ended timerange or
+    /// `live_edge`); the item ends earlier on cut/take/hard time. Ignored for bounded items.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Per-item override of the global hard-time overrun policy. Only valid with `start_time`.
+    #[serde(default)]
+    pub on_overrun: Option<OverrunPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -216,7 +257,7 @@ impl Playlist {
 
 /// One media object (a TS segment) of a flow, as resolved from a TAMS store.
 /// Shared contract between `tams-client` (produces) and `playout-pipeline` (consumes).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaSegment {
     pub object_id: String,
     /// Presigned GET URLs, tried in order. Never contain credentials we own; may expire.
@@ -231,8 +272,53 @@ pub struct MediaSegment {
     pub object_range_ns: Option<(i64, i64)>,
 }
 
+/// Request for a sliding window of segments of one item (M3, ADR 0001 §14 "Live edge").
+/// Produced by the scheduler, executed by the resolver (`ClipResolver::resolve_window`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowRequest {
+    /// Item to resolve.
+    pub item_id: String,
+    /// Window start on the flow timeline (TAI ns, inclusive).
+    pub from_ns: i64,
+    /// Window end on the flow timeline (TAI ns, exclusive).
+    pub to_ns: i64,
+    /// Live only: only segments ending after this time are interesting; the resolver long-polls
+    /// (`newer_than`) until one exists or `wait_ms` elapses. `None` = plain listing.
+    pub after_ns: Option<i64>,
+    /// Maximum long-poll hold in ms (0 = do not wait).
+    pub wait_ms: u64,
+}
+
+/// Result of resolving one [`WindowRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWindow {
+    /// Format of the flow (checked against the program).
+    pub format: FlowFormat,
+    /// Segments in presentation order overlapping the window. Gaps in the chain are reported by
+    /// the segment timestamps, not hidden.
+    pub segments: Vec<MediaSegment>,
+    /// The listing is complete up to this flow time (TAI ns).
+    pub covered_to_ns: i64,
+    /// Live: end of the newest segment of the flow (`None` for bounded flows or empty live flows).
+    pub head_ns: Option<i64>,
+    /// The flow's timerange is closed: no more segments will appear after `covered_to_ns`.
+    pub ended: bool,
+}
+
+/// Result of a pre-flight check of an item against its store and the program format
+/// (`tams-client::TamsClient::preflight`, `ClipResolver::preflight`; ADR 0001 §14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Preflight {
+    /// The flow covers the item's timerange (live: the flow has a head).
+    pub covers_timerange: bool,
+    /// The flow format matches the program format.
+    pub format_ok: bool,
+    /// Number of segments found for the timerange (0 for an empty live flow).
+    pub segments_found: usize,
+}
+
 /// Properties of the flow needed to check the program format (ADR §11).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlowFormat {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -273,5 +359,44 @@ mod tests {
         assert_eq!(p.items.len(), 2);
         assert_eq!(p.revision, 1);
         assert_eq!(p.items[0].scte35.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn r(tr: &str, live_edge: bool) -> TamsRef {
+        TamsRef {
+            timerange: tr.into(),
+            live_edge,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_live_detects_open_end_and_live_edge() {
+        assert!(!r("[0:0_10:0)", false).is_live());
+        assert!(r("[5:0_", false).is_live());
+        assert!(r("[5:0_)", false).is_live());
+        assert!(r("[0:0_10:0)", true).is_live());
+        assert!(!r("garbage", false).is_live());
+    }
+
+    #[test]
+    fn new_fields_default_when_absent() {
+        let it: PlaylistItem = serde_json::from_str(
+            r#"{"id":"a","tams":{"store":"http://x","flow_id":"00000000-0000-0000-0000-000000000001","timerange":"[0:0_1:0)"}}"#,
+        )
+        .unwrap();
+        assert!(!it.tams.live_edge);
+        assert_eq!(it.duration_ms, None);
+        assert_eq!(it.on_overrun, None);
+        let it: PlaylistItem = serde_json::from_str(
+            r#"{"id":"a","duration_ms":5000,"on_overrun":"skip_next","tams":{"store":"http://x","flow_id":"00000000-0000-0000-0000-000000000001","timerange":"[0:0_","live_edge":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(it.on_overrun, Some(OverrunPolicy::SkipNext));
+        assert!(it.tams.is_live());
     }
 }

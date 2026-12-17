@@ -1,5 +1,8 @@
 //! playout-server: CLI entry point. Milestone 1 provides the `play` subcommand.
 
+// Control API skeleton (M3 Phase 0); wired into the server in slice M3a.
+#[allow(dead_code)]
+mod control;
 mod resolver;
 
 use anyhow::{bail, Context, Result};
