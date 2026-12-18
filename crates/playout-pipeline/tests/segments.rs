@@ -32,6 +32,14 @@ fn init() {
     std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
     std::env::set_var("no_proxy", "127.0.0.1,localhost");
     gst::init().unwrap();
+    // Engine warnings/errors (e.g. why a segment was filled) show up in the output of failing tests.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_test_writer()
+        .try_init();
 }
 
 /// Engine tests run one at a time: each runs a real-time 720p encoder.
