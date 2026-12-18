@@ -922,6 +922,9 @@ fn decode_segment(
     let range = seg.object_range_ns;
     let (v2, a2, ctl2) = (v.clone(), a.clone(), ctl.clone());
     let pipeline_weak = pipeline.downgrade();
+    let trace: Arc<Mutex<Vec<String>>> = Arc::default();
+    let t0 = Instant::now();
+    let trace_pad = trace.clone();
     dec.connect_pad_added(move |_, pad| {
         let Some(pipeline) = pipeline_weak.upgrade() else {
             return;
@@ -931,6 +934,11 @@ fn decode_segment(
             .or_else(|| Some(pad.query_caps(None)))
             .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
             .unwrap_or_default();
+        trace_pad.lock().unwrap().push(format!(
+            "+{}ms pad-added {} {name}",
+            t0.elapsed().as_millis(),
+            pad.name()
+        ));
         let res = if name.starts_with("video/") {
             add_video_branch(
                 &pipeline,
@@ -992,6 +1000,10 @@ fn decode_segment(
                 match m.view() {
                     gst::MessageView::Eos(_) => {
                         eos_seen = true;
+                        trace
+                            .lock()
+                            .unwrap()
+                            .push(format!("+{}ms bus-eos", t0.elapsed().as_millis()));
                         let (exp, got) = (
                             ctl.expected.load(Ordering::Acquire),
                             ctl.branches_eos.load(Ordering::Acquire),
@@ -1012,6 +1024,18 @@ fn decode_segment(
                         ))
                     }
                     gst::MessageView::StreamsSelected(sel) => {
+                        trace.lock().unwrap().push(format!(
+                            "+{}ms streams-selected {:?}",
+                            t0.elapsed().as_millis(),
+                            sel.streams()
+                                .iter()
+                                .map(|s| format!(
+                                    "{}:{:?}",
+                                    s.stream_id().unwrap_or_default(),
+                                    s.stream_type()
+                                ))
+                                .collect::<Vec<_>>()
+                        ));
                         let (v, a) =
                             count_av_streams(sel.streams().iter().map(|s| s.stream_type()));
                         ctl.expected.store(v + a, Ordering::Release);
@@ -1019,7 +1043,21 @@ fn decode_segment(
                     // Fallback until the selection is known: decodebin3 outputs the first
                     // stream of each type by default.
                     gst::MessageView::StreamCollection(c)
-                        if ctl.expected.load(Ordering::Acquire) < 0 =>
+                        if {
+                            trace.lock().unwrap().push(format!(
+                                "+{}ms collection {:?}",
+                                t0.elapsed().as_millis(),
+                                c.stream_collection()
+                                    .iter()
+                                    .map(|s| format!(
+                                        "{}:{:?}",
+                                        s.stream_id().unwrap_or_default(),
+                                        s.stream_type()
+                                    ))
+                                    .collect::<Vec<_>>()
+                            ));
+                            ctl.expected.load(Ordering::Acquire) < 0
+                        } =>
                     {
                         let (v, a) =
                             count_av_streams(c.stream_collection().iter().map(|s| s.stream_type()));
@@ -1076,6 +1114,7 @@ fn decode_segment(
             audio_samples = af,
             expected_streams = ctl.expected.load(Ordering::Acquire),
             drained_streams = ctl.branches_eos.load(Ordering::Acquire),
+            trace = ?trace.lock().unwrap(),
             "segment decoded without video or without audio; the missing part is filled"
         );
     }
