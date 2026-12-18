@@ -29,6 +29,11 @@ use std::time::{Duration, Instant};
 
 /// Fill (black / silence) is only committed for slots at most this far ahead of the
 /// clock, so a clip that is about to deliver is not pre-empted by fill.
+/// Force an IDR on the first clip frame after an item start or a fill. Off: it breaks the strict
+/// 2 s GOP grid (quality gate `video.gop`, tolerance 0) and `qp_min` already keeps that frame small.
+/// SCTE-35 splice points (M3c) force an IDR explicitly through `ProgramPipeline::request_idr`.
+const FORCE_IDR_AT_ITEM_START: bool = false;
+
 const FILL_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 
 /// Everything a clip opener needs; handed to [`ClipOpen::open`] on the clip-open thread.
@@ -402,6 +407,10 @@ struct Engine {
     v_n: u64,
     a_samples: u64,
     v_underflow: bool,
+    /// The next clip video frame must be an IDR (item start / first frame after fill).
+    want_idr: bool,
+    /// The previous video frame pushed was fill or black.
+    last_video_filler: bool,
     a_underflow: bool,
     last_backlog_warn: Option<Instant>,
     black: gst::Buffer,
@@ -481,6 +490,8 @@ impl Engine {
             v_n: 0,
             a_samples: 0,
             v_underflow: false,
+            want_idr: true,
+            last_video_filler: true,
             a_underflow: false,
             last_backlog_warn: None,
             cm: None,
@@ -588,6 +599,24 @@ impl Engine {
         let ns = (ns - self.offset()).max(0) as i128;
         let (num, den) = (self.fmt.fps_num as i128, self.fmt.fps_den as i128);
         ((2 * ns * num + den * 1_000_000_000) / (2 * den * 1_000_000_000)) as i64
+    }
+
+    /// Whether a fill slot may be held back until it is due (so a clip that is about to deliver can
+    /// take it). In commanded mode with no clip on air and no item start due at this position, the
+    /// slot is committed fill (hard-timed gap, take timeout, ...): emit it at once so the muxer
+    /// keeps its full runway (otherwise the SRT output shows a ~150-200 ms read gap at the cut).
+    fn fill_may_wait(&self, underflow: bool, pts: gst::ClockTime) -> bool {
+        let Some(cm) = self.cm.as_ref() else {
+            return true;
+        };
+        if underflow || cm.finish || matches!(self.cur, Slot::Clip(_)) {
+            return true;
+        }
+        let at =
+            pts.nseconds() as i64 + self.offset() + self.fmt.frame_duration().nseconds() as i64;
+        cm.ops
+            .iter()
+            .any(|o| o.kind == OpKind::Start && o.at_ns <= at)
     }
 
     fn cursor_timeline_ns(&self) -> i64 {
@@ -964,6 +993,7 @@ impl Engine {
         self.sequence += 1;
         let sequence = self.sequence;
         tracing::info!(clip = %meta.label, sequence, "clip on air");
+        self.want_idr = true;
         let v = if dec.video.is_some() {
             St::Live
         } else {
@@ -1204,10 +1234,14 @@ impl Engine {
         };
         let pts = self.fmt.video_pts(self.v_n);
         let dur = self.fmt.frame_duration();
-        if matches!(action, A::Fill { .. }) && pts > now + FILL_MARGIN {
+        if matches!(action, A::Fill { .. })
+            && pts > now + FILL_MARGIN
+            && self.fill_may_wait(matches!(action, A::Fill { underflow: true }), pts)
+        {
             // Not due yet: give the clip a chance to deliver before committing to fill.
             return false;
         }
+        let data_frame = matches!(action, A::Data(_));
         let (buf, filled) = match action {
             A::Wait => return false,
             A::Data(b) => (b, false),
@@ -1231,6 +1265,11 @@ impl Engine {
         if filled {
             self.status.update(|s| s.fill_video_frames += 1);
         }
+        if FORCE_IDR_AT_ITEM_START && data_frame && (self.want_idr || self.last_video_filler) {
+            self.program.request_idr(Some(pts));
+            self.want_idr = false;
+        }
+        self.last_video_filler = !data_frame;
         if let Err(e) = self.program.push_video(buf) {
             tracing::warn!(pts = %pts, error = ?e, "video buffer rejected by the program pipeline");
         }
@@ -1327,7 +1366,10 @@ impl Engine {
         };
         let pts = self.fmt.audio_pts(self.a_samples);
         let dur = self.fmt.audio_pts(AUDIO_CHUNK_SAMPLES);
-        if matches!(action, A::Fill { .. }) && pts > now + FILL_MARGIN {
+        if matches!(action, A::Fill { .. })
+            && pts > now + FILL_MARGIN
+            && self.fill_may_wait(matches!(action, A::Fill { underflow: true }), pts)
+        {
             return false;
         }
         let (buf, filled) = match action {

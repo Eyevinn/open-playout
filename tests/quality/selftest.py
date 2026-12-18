@@ -144,7 +144,7 @@ def main():
     def sim(first_bits, slack):
         aus = [{"dts": 90000 * i * 40 // 1000, "bytes": (first_bits if i == 0 else 4000 * 40 // 8) // (8 if i == 0 else 1), "sei": []} for i in range(30)]
         return qv.hrd_simulate(aus, {}, 4_000_000, 560_000, True, slack)["underflow"]
-    for nm, bits, slack, want_fail in [("hrd_slack_m3_571k_ok", 572_000, 56_000, False), ("hrd_slack_m3_20pct_over_fails", 672_000, 56_000, True),
+    for nm, bits, slack, want_fail in [("hrd_within_cpb_ok", 500_000, 64, False), ("hrd_20pct_over_fails", 672_000, 64, True),
                                        ("hrd_slack_default_571k_fails", 572_000, 64, True)]:
         if a.only and a.only not in "hrd_slack":
             continue

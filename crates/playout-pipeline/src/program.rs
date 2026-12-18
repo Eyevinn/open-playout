@@ -23,6 +23,7 @@ use anyhow::{anyhow, Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -59,6 +60,11 @@ pub struct ProgramConfig {
     /// 250 -> 96 ms late, 200 -> 9 ms late, 140 -> on time. The first IDR after a fill needs ~570 kbit
     /// (S6b), so no value passes both `tr.stc_dts` and a strict `video.vbv_underflow` there.
     pub vbv_buf_ms: u32,
+    /// x264 minimum QP. After a long black fill the rate control remembers near-empty frames and
+    /// spends a huge IDR + P pair (570+ kbit, over the 560 kbit CPB and past its DTS); a QP floor keeps
+    /// the first frames after a fill small (S6b: 20 -> IDR 227 kbit, `tr.stc_dts` margin 67 ms, CPB
+    /// need 335 of 560 kbit; 10, the x264 default, fails both). Steady-state QP of 4 Mbit/s 720p is above it.
+    pub qp_min: u32,
     /// Delay between (re)connect attempts of the output.
     pub reconnect_delay: Duration,
 }
@@ -74,6 +80,10 @@ impl ProgramConfig {
             gop_seconds: 2,
             pcr_interval_ms: 40,
             // `PLAYOUT_VBV_BUF_MS` overrides the default (tuning / experiments).
+            qp_min: std::env::var("PLAYOUT_QP_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20),
             vbv_buf_ms: std::env::var("PLAYOUT_VBV_BUF_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -101,6 +111,7 @@ pub struct ProgramPipeline {
     pipeline: gst::Pipeline,
     video: gst_app::AppSrc,
     audio: gst_app::AppSrc,
+    venc: gst::Element,
     format: ProgramFormat,
     shared: Arc<Shared>,
     status: StatusHandle,
@@ -158,6 +169,7 @@ impl ProgramPipeline {
         // must be set as a property (found by the quality gate, TR/H.264 Annex C).
         venc.set_property_from_str("nal-hrd", "cbr");
         venc.set_property("option-string", "scenecut=0");
+        venc.set_property("qp-min", cfg.qp_min.clamp(0, 51));
 
         let vparse = make("h264parse", "vparse")?;
         vparse.set_property("config-interval", -1i32); // SPS/PPS before every IDR
@@ -259,6 +271,7 @@ impl ProgramPipeline {
             pipeline,
             video,
             audio,
+            venc: venc.clone(),
             format: f,
             shared: Arc::new(Shared {
                 epoch: AtomicU64::new(0),
@@ -335,6 +348,21 @@ impl ProgramPipeline {
 
     pub fn push_video(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {
         self.video.push_buffer(buf).map(|_| ())
+    }
+
+    /// Ask the encoder for an IDR (with SPS/PPS) at the video frame whose running time is `at`
+    /// (the next frame when `None`). Used at item starts and fill -> content transitions so the
+    /// first picture of an item is an IDR (splice point; also keeps it within the CPB).
+    pub fn request_idr(&self, at: Option<gst::ClockTime>) {
+        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+            .running_time(at)
+            .all_headers(true)
+            .build();
+        if let Some(pad) = self.venc.static_pad("src") {
+            if !pad.send_event(ev) {
+                tracing::debug!("encoder ignored the force-key-unit request");
+            }
+        }
     }
 
     pub fn push_audio(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {

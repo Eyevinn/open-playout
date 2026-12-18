@@ -21,10 +21,3 @@ splice_pts_tolerance_frames = 0.5
 # Registration descriptor 'CUEI' in the PMT is required for M3 (ADR 0001 s13 / SCTE 35 s.8.1).
 require_registration_descriptor = true
 
-[video]
-# M3 only (the default thresholds.toml keeps 64 bits, so M1/M2 are unchanged). The encoder buffer is small (PLAYOUT_VBV_BUF_MS 140 ms =
-# 560 kbit at 4000 kbit/s) so that no AU is late after a long black/silence fill. The first IDR after such a fill needs about 570 kbit
-# (measured 571 vs 560), i.e. it slightly exceeds the CPB. Allowed overshoot = 10 % of the CPB (56 kbit); 20 % over (672 kbit) still FAILs.
-# Known limitation: rate control after a long fill (to be considered in M3c).
-# stc_dts_margin_ms is deliberately NOT relaxed.
-hrd_slack_bits = 56000
