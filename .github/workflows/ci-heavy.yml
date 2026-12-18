@@ -62,6 +62,9 @@ jobs:
             "https://github.com/tsduck/tsduck/releases/download/v${TSDUCK_VERSION}/tsduck_${TSDUCK_VERSION}.ubuntu24_amd64.deb"
           sudo apt-get install -y /tmp/tsduck.deb
           tsanalyze --version
+      - name: Overlay plugin diagnostics
+        run: |
+          gst-inspect-1.0 timeoverlay >/dev/null 2>&1 && echo "timeoverlay: ok" || { echo "timeoverlay: MISSING"; apt-cache search pango | grep -i gst || true; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p playout-server
