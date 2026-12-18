@@ -1,20 +1,39 @@
 # open-playout
 
-A playout video server in Rust and GStreamer. It reads a **playlist of [TAMS](https://github.com/bbc/tams)
-references**, plays it out as one continuous **MPEG-TS over SRT** stream (caller mode), and offers a **WHEP**
-endpoint as a confidence monitor that shows what is on air. The playlist can be edited while on air over an HTTP API,
-items can follow live TAMS flows, and SCTE-35 cues defined on playlist items are injected into the stream.
+[![License](https://img.shields.io/github/license/Eyevinn/open-playout)](LICENSE)
+[![Release](https://img.shields.io/github/v/tag/Eyevinn/open-playout?label=release)](https://github.com/Eyevinn/open-playout/tags)
+
+An open-source **playout video server** in Rust and GStreamer. It reads a playlist of
+[TAMS](https://github.com/bbc/tams) references and plays it out as one continuous **MPEG-TS over SRT** stream, with a
+**WHEP** (WebRTC) endpoint as a confidence monitor that shows what is on air.
 
 ```
 playlist ► scheduler ► TAMS client ► clip pipelines ► program pipeline ► srtsink ► SRT listener / srt-splice
  ▲ edits (HTTP)                                              └─ tap ► monitor pipeline ► WHEP (WebRTC via TURN)
 ```
 
-It runs on plain CPU (x264 + AAC), keeps no state on disk, is configured only through environment variables, and is
-packaged as a container image that can be imported as an Eyevinn Open Source Cloud (Liivo) block.
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ADR 0001](docs/adr/0001-playout-architecture.md).
+## Highlights
+
+- **Never goes dark.** The SRT output is one persistent pipeline; a missing clip, a slow store or an underrun is
+  filled with black and silence and logged, never a stop.
+- **Playlists from TAMS.** Frame-accurate items from time ranges of [TAMS](https://github.com/bbc/tams) flows, including
+  **live flows** and hard-timed items.
+- **Edit while on air.** Insert, remove, replace, take and cut over an HTTP API with optimistic concurrency
+  (`ETag` / `If-Match`) and a frozen horizon.
+- **SCTE-35.** Splice cues defined on playlist items are generated and injected, with a forced IDR at every splice point.
+- **WHEP confidence monitor.** A low-bitrate, fully isolated monitor pipeline with TURN support (relay-only over
+  TCP/TLS), so the container needs no UDP port.
+- **Simple to run.** CPU only (x264 + AAC), no state on disk, configured by environment variables, packaged for
+  Eyevinn Open Source Cloud (Liivo).
 
 **Status: v0.1.0, early release.** See [Limits and known limitations](#limits-and-known-limitations).
+
+**Contents:** [Quick start](#quick-start) · [Playlist format](#playlist-format) · [Control API](#control-api) ·
+[SCTE-35](#scte-35) · [WHEP monitor and TURN](#whep-confidence-monitor-and-turn) ·
+[Configuration and deployment](#configuration-and-deployment) · [Limits](#limits-and-known-limitations) ·
+[Testing](#testing) · [Contributing](#contributing)
+
+Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ADR 0001](docs/adr/0001-playout-architecture.md).
 
 ## Quick start
 
@@ -26,7 +45,7 @@ docker run --rm -p 8080:8080 \
   -e PLAYOUT_SRT_URI='srt://relay.example.com:9000?streamid=playout-1' \
   -e PLAYOUT_PLAYLIST_JSON="$(cat examples/playlist.json)" \
   open-playout
-curl -i localhost:8080/ready
+curl -i localhost:8080/ready      # 200 once the pipeline runs
 ```
 
 A prebuilt image at `ghcr.io/eyevinn/open-playout` is planned for version tags and is not published yet.
