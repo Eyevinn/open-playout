@@ -15,7 +15,7 @@
   "deployConfig": {
     "api-docs-path": "/openapi.json",
     "memory-mib": "1024",
-    "public-paths": "^/monitor,^/health,^/ready,^/version",
+    "public-paths": "^/monitor,^/whep,^/health,^/ready,^/version",
     "use-stable-image": "true"
   },
   "health": {
