@@ -913,7 +913,11 @@ fn decode_segment(
     src.set_property_from_str("format", "bytes");
     src.set_property_from_str("stream-type", "stream");
     src.set_property("max-bytes", 0u64);
-    let dec = mk("decodebin3")?;
+    // Classic `decodebin`, not `decodebin3`: decodebin3 auto-selects the streams whose parser pad
+    // exists when the first collection arrives (audio, typically) and ignores a later
+    // SelectStreams once the input has ended, so the video pad was sometimes never exposed.
+    // `decodebin` exposes every stream and signals `no-more-pads` deterministically.
+    let dec = mk("decodebin")?;
     pipeline.add_many([&src, &dec]).map_err(|e| e.to_string())?;
     src.link(&dec).map_err(|e| e.to_string())?;
 
@@ -925,6 +929,22 @@ fn decode_segment(
     let trace: Arc<Mutex<Vec<String>>> = Arc::default();
     let t0 = Instant::now();
     let trace_pad = trace.clone();
+    let (video_seen, audio_seen) = (
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    {
+        let ctl_nmp = ctl.clone();
+        let trace_nmp = trace.clone();
+        dec.connect_no_more_pads(move |_| {
+            let n = ctl_nmp.branches.load(Ordering::Acquire);
+            trace_nmp.lock().unwrap().push(format!(
+                "+{}ms no-more-pads branches={n}",
+                t0.elapsed().as_millis()
+            ));
+            ctl_nmp.expected.store(n, Ordering::Release);
+        });
+    }
     dec.connect_pad_added(move |_, pad| {
         let Some(pipeline) = pipeline_weak.upgrade() else {
             return;
@@ -939,7 +959,17 @@ fn decode_segment(
             t0.elapsed().as_millis(),
             pad.name()
         ));
-        let res = if name.starts_with("video/") {
+        // Only the first video and the first audio stream are played.
+        let first_of_kind = if name.starts_with("video/") {
+            !video_seen.swap(true, Ordering::AcqRel)
+        } else if name.starts_with("audio/") {
+            !audio_seen.swap(true, Ordering::AcqRel)
+        } else {
+            false
+        };
+        let res = if !first_of_kind {
+            Ok(())
+        } else if name.starts_with("video/") {
             add_video_branch(
                 &pipeline,
                 pad,
@@ -981,7 +1011,6 @@ fn decode_segment(
         let _ = appsrc.end_of_stream();
         let bus = pipeline.bus().ok_or("no bus")?;
         let mut eos_seen = false;
-        let mut selected_ids: Vec<String> = Vec::new();
         loop {
             if ctl.stop.load(Ordering::Acquire) {
                 return Err("stopped".into());
@@ -991,12 +1020,7 @@ fn decode_segment(
             }
             if let Some(m) = bus.timed_pop_filtered(
                 gst::ClockTime::from_mseconds(50),
-                &[
-                    gst::MessageType::Error,
-                    gst::MessageType::Eos,
-                    gst::MessageType::StreamsSelected,
-                    gst::MessageType::StreamCollection,
-                ],
+                &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
                 match m.view() {
                     gst::MessageView::Eos(_) => {
@@ -1023,32 +1047,6 @@ fn decode_segment(
                             e.error(),
                             e.debug().unwrap_or_default()
                         ))
-                    }
-                    gst::MessageView::StreamsSelected(sel) => {
-                        trace.lock().unwrap().push(format!(
-                            "+{}ms streams-selected {}",
-                            t0.elapsed().as_millis(),
-                            describe_streams(sel.streams().iter().map(gst::Stream::clone))
-                        ));
-                    }
-                    gst::MessageView::StreamCollection(c) => {
-                        let coll = c.stream_collection();
-                        trace.lock().unwrap().push(format!(
-                            "+{}ms collection {}",
-                            t0.elapsed().as_millis(),
-                            describe_streams(coll.iter())
-                        ));
-                        // Select the first video and the first audio stream explicitly.
-                        // Left to itself decodebin3 selects only the streams whose parsebin
-                        // pad exists at that moment (audio is ready long before video) and
-                        // the rest is never exposed once the input has ended.
-                        let (ids, n) = pick_av_streams(&coll);
-                        if ids != selected_ids {
-                            ctl.expected.store(n, Ordering::Release);
-                            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                            dec.send_event(gst::event::SelectStreams::new(&refs));
-                            selected_ids = ids;
-                        }
                     }
                     _ => {}
                 }
@@ -1114,39 +1112,6 @@ fn decode_segment(
         );
     }
     Ok(())
-}
-
-/// Ids of the first video and the first audio stream of a collection, and their number.
-fn pick_av_streams(c: &gst::StreamCollection) -> (Vec<String>, i32) {
-    let (mut video, mut audio) = (None, None);
-    for st in c.iter() {
-        let t = st.stream_type();
-        if t.contains(gst::StreamType::VIDEO) {
-            video = video.or(st.stream_id());
-        } else if t.contains(gst::StreamType::AUDIO) {
-            audio = audio.or(st.stream_id());
-        }
-    }
-    let ids: Vec<String> = video
-        .into_iter()
-        .chain(audio)
-        .map(|s| s.to_string())
-        .collect();
-    let n = ids.len() as i32;
-    (ids, n)
-}
-
-fn describe_streams(c: impl IntoIterator<Item = gst::Stream>) -> String {
-    c.into_iter()
-        .map(|s| {
-            format!(
-                "{}:{:?}",
-                s.stream_id().unwrap_or_default(),
-                s.stream_type()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn add_video_branch(
