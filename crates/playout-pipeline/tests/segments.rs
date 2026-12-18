@@ -1144,9 +1144,14 @@ fn expired_presigned_urls_are_refreshed_through_the_resolver() {
     .unwrap();
     let d = drain(&dec);
     let got: Vec<u64> = d.frames.iter().map(frame_hash).collect();
-    assert_eq!(got, reference(2));
-    assert_eq!(calls.load(Ordering::Acquire), 2);
     let st = status.snapshot();
+    assert!(
+        got == reference(2),
+        "frames differ (got {}): calls={} status={st:?}",
+        got.len(),
+        calls.load(Ordering::Acquire)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 2);
     assert_eq!(st.segments_failed + st.fill_video_frames, 0, "{st:?}");
 }
 
