@@ -981,6 +981,7 @@ fn decode_segment(
         let _ = appsrc.end_of_stream();
         let bus = pipeline.bus().ok_or("no bus")?;
         let mut eos_seen = false;
+        let mut selected_ids: Vec<String> = Vec::new();
         loop {
             if ctl.stop.load(Ordering::Acquire) {
                 return Err("stopped".into());
@@ -1025,43 +1026,29 @@ fn decode_segment(
                     }
                     gst::MessageView::StreamsSelected(sel) => {
                         trace.lock().unwrap().push(format!(
-                            "+{}ms streams-selected {:?}",
+                            "+{}ms streams-selected {}",
                             t0.elapsed().as_millis(),
-                            sel.streams()
-                                .iter()
-                                .map(|s| format!(
-                                    "{}:{:?}",
-                                    s.stream_id().unwrap_or_default(),
-                                    s.stream_type()
-                                ))
-                                .collect::<Vec<_>>()
+                            describe_streams(sel.streams().iter().map(gst::Stream::clone))
                         ));
-                        let (v, a) =
-                            count_av_streams(sel.streams().iter().map(|s| s.stream_type()));
-                        ctl.expected.store(v + a, Ordering::Release);
                     }
-                    // Fallback until the selection is known: decodebin3 outputs the first
-                    // stream of each type by default.
-                    gst::MessageView::StreamCollection(c)
-                        if {
-                            trace.lock().unwrap().push(format!(
-                                "+{}ms collection {:?}",
-                                t0.elapsed().as_millis(),
-                                c.stream_collection()
-                                    .iter()
-                                    .map(|s| format!(
-                                        "{}:{:?}",
-                                        s.stream_id().unwrap_or_default(),
-                                        s.stream_type()
-                                    ))
-                                    .collect::<Vec<_>>()
-                            ));
-                            ctl.expected.load(Ordering::Acquire) < 0
-                        } =>
-                    {
-                        let (v, a) =
-                            count_av_streams(c.stream_collection().iter().map(|s| s.stream_type()));
-                        ctl.expected.store(v.min(1) + a.min(1), Ordering::Release);
+                    gst::MessageView::StreamCollection(c) => {
+                        let coll = c.stream_collection();
+                        trace.lock().unwrap().push(format!(
+                            "+{}ms collection {}",
+                            t0.elapsed().as_millis(),
+                            describe_streams(coll.iter())
+                        ));
+                        // Select the first video and the first audio stream explicitly.
+                        // Left to itself decodebin3 selects only the streams whose parsebin
+                        // pad exists at that moment (audio is ready long before video) and
+                        // the rest is never exposed once the input has ended.
+                        let (ids, n) = pick_av_streams(&coll);
+                        if ids != selected_ids {
+                            ctl.expected.store(n, Ordering::Release);
+                            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                            dec.send_event(gst::event::SelectStreams::new(&refs));
+                            selected_ids = ids;
+                        }
                     }
                     _ => {}
                 }
@@ -1121,17 +1108,37 @@ fn decode_segment(
     Ok(())
 }
 
-/// Number of audio and video streams among `types`.
-fn count_av_streams(types: impl Iterator<Item = gst::StreamType>) -> (i32, i32) {
-    let (mut v, mut a) = (0, 0);
-    for t in types {
+/// Ids of the first video and the first audio stream of a collection, and their number.
+fn pick_av_streams(c: &gst::StreamCollection) -> (Vec<String>, i32) {
+    let (mut video, mut audio) = (None, None);
+    for st in c.iter() {
+        let t = st.stream_type();
         if t.contains(gst::StreamType::VIDEO) {
-            v += 1;
+            video = video.or(st.stream_id());
         } else if t.contains(gst::StreamType::AUDIO) {
-            a += 1;
+            audio = audio.or(st.stream_id());
         }
     }
-    (v, a)
+    let ids: Vec<String> = video
+        .into_iter()
+        .chain(audio)
+        .map(|s| s.to_string())
+        .collect();
+    let n = ids.len() as i32;
+    (ids, n)
+}
+
+fn describe_streams(c: impl IntoIterator<Item = gst::Stream>) -> String {
+    c.into_iter()
+        .map(|s| {
+            format!(
+                "{}:{:?}",
+                s.stream_id().unwrap_or_default(),
+                s.stream_type()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn add_video_branch(
