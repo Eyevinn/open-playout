@@ -23,6 +23,13 @@ pub const ERROR_CODES: &[&str] = &[
     "unknown_item",
     "not_implemented",
     "not_ready",
+    "invalid_offer",
+    "no_common_codec",
+    "monitor_full",
+    "monitor_disabled",
+    "ice_gather_timeout",
+    "unknown_session",
+    "unsupported_media_type",
 ];
 
 /// An API error. Renders as problem+json:

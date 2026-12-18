@@ -241,6 +241,11 @@ pub struct PlayoutConfig {
     pub failure_fill: Duration,
     /// A clip that has produced no data this long after becoming current is failed.
     pub clip_start_timeout: Duration,
+    /// After the engine stops (status `Stopped`/`Finished`, EOS drained) park the engine thread
+    /// instead of setting the pipeline to NULL. The owner must then end the process itself
+    /// (`_exit`): tearing the pipeline down can abort the process in GLib's threaded resolver
+    /// (srtsink cancelling its address lookup, observed on Debian trixie). Default false.
+    pub park_on_stop: bool,
 }
 
 impl PlayoutConfig {
@@ -252,6 +257,7 @@ impl PlayoutConfig {
             preload_lead: Duration::from_secs(5),
             failure_fill: Duration::from_secs(1),
             clip_start_timeout: Duration::from_secs(10),
+            park_on_stop: false,
         }
     }
 }
@@ -262,9 +268,15 @@ pub struct Playout {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     link: Option<EngineLink>,
+    monitor: crate::monitor::MonitorHandle,
 }
 
 impl Playout {
+    /// Handle of the WHEP confidence monitor (M4); always valid, answers `Disabled` when turned off.
+    pub fn monitor(&self) -> crate::monitor::MonitorHandle {
+        self.monitor.clone()
+    }
+
     pub fn start(cfg: PlayoutConfig, source: impl ClipSource) -> Result<Self> {
         Self::start_inner(cfg, Box::new(source), false)
     }
@@ -325,6 +337,8 @@ impl Playout {
                 last_scte_frame: 0,
             });
         }
+        let monitor = program.monitor();
+        let park_on_stop = cfg.park_on_stop;
         let mut engine = Engine::new(cfg, program.clone(), status.clone(), source, stop.clone());
         engine.cm = cm;
         program.start();
@@ -332,6 +346,12 @@ impl Playout {
             .name("playout-engine".into())
             .spawn(move || {
                 engine.run();
+                if park_on_stop {
+                    // Never returns: the process is ended by its owner (see `park_on_stop`).
+                    loop {
+                        std::thread::park();
+                    }
+                }
                 program.shutdown();
             })?;
         Ok(Self {
@@ -339,6 +359,7 @@ impl Playout {
             stop,
             thread: Some(thread),
             link,
+            monitor,
         })
     }
 

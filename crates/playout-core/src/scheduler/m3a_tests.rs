@@ -1489,3 +1489,106 @@ fn live_edge_first_item_with_late_resolve_still_waits_and_anchors_once() {
     let start = sim.started()[0].1;
     assert_eq!(a[0].1, start);
 }
+
+fn replace_all(p: Playlist) -> EditRequest {
+    EditRequest {
+        if_match: None,
+        take: false,
+        op: EditOp::Replace { playlist: p },
+    }
+}
+
+fn idle_cfg(after_end: bool) -> SchedulerConfig {
+    SchedulerConfig {
+        allow_idle: true,
+        idle_after_end: after_end,
+        ..cfg()
+    }
+}
+
+#[test]
+fn empty_playlist_idles_until_an_edit_supplies_items() {
+    assert!(
+        Scheduler::new(pl(&[]), cfg()).is_err(),
+        "default rejects empty"
+    );
+    let mut sim = Sim::new(pl(&[]), idle_cfg(false));
+    assert_eq!(sim.s.phase(), Phase::Idle);
+    sim.run_to(30 * S);
+    assert!(sim.started().is_empty());
+    // take and cut are refused while idle
+    let ds = sim.feed(
+        30 * S,
+        Event::Take {
+            request_id: 1,
+            item_id: "A".into(),
+            if_match: None,
+        },
+    );
+    assert!(rejection(&ds).is_some(), "{ds:?}");
+    let ds = sim.feed(
+        30 * S,
+        Event::Edit {
+            request_id: 2,
+            request: replace_all(pl(&[("A", 10), ("B", 10)])),
+        },
+    );
+    assert!(rejection(&ds).is_none(), "{ds:?}");
+    sim.run_to(31 * S);
+    assert_eq!(sim.s.phase(), Phase::Running);
+    assert_eq!(sim.started()[0].0, "A");
+    sim.run_to(60 * S);
+    assert!(sim.started().iter().any(|(i, _)| i == "B"));
+}
+
+#[test]
+fn ended_playlist_parks_idle_and_a_new_playlist_can_start() {
+    let mut sim = Sim::new(pl(&[("A", 5)]), idle_cfg(true));
+    sim.run_to(20 * S);
+    assert_eq!(sim.s.phase(), Phase::Idle);
+    assert!(!sim
+        .all
+        .iter()
+        .any(|d| matches!(d, Decision::PlaylistEnded { .. })));
+    sim.run_to(40 * S);
+    assert_eq!(sim.started().len(), 1);
+    let ds = sim.feed(
+        40 * S,
+        Event::Edit {
+            request_id: 1,
+            request: replace_all(pl(&[("N", 5)])),
+        },
+    );
+    assert!(rejection(&ds).is_none(), "{ds:?}");
+    sim.run_to(41 * S);
+    assert_eq!(
+        sim.started().last().unwrap().0,
+        "N",
+        "{ds:?} {:?}",
+        sim.s.phase()
+    );
+    sim.run_to(60 * S);
+    assert_eq!(
+        sim.s.phase(),
+        Phase::Idle,
+        "parked again after the new playlist ends"
+    );
+}
+
+#[test]
+fn default_still_finishes_when_the_playlist_ends() {
+    let mut sim = Sim::new(pl(&[("A", 5)]), cfg());
+    sim.run_to(20 * S);
+    assert_eq!(sim.s.phase(), Phase::Finished);
+    assert!(sim
+        .all
+        .iter()
+        .any(|d| matches!(d, Decision::PlaylistEnded { .. })));
+}
+
+#[test]
+fn stop_while_idle_reports_stopped() {
+    let mut sim = Sim::new(pl(&[]), idle_cfg(false));
+    let ds = sim.feed(S, Event::Stop);
+    assert!(ds.iter().any(|d| matches!(d, Decision::Stopped { .. })));
+}

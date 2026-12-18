@@ -100,6 +100,12 @@ pub struct SchedulerConfig {
     /// Unix time in ns of timeline 0 (set once at start). Needed to place hard-timed items
     /// (`start_time`); `None` = `start_time` is ignored.
     pub timeline_origin_unix_ns: Option<i64>,
+    /// Accept an empty playlist: the scheduler idles (black/silence from the engine) until an edit
+    /// supplies items. Default false (an empty playlist is rejected).
+    pub allow_idle: bool,
+    /// A non-looping playlist that ends parks the scheduler idle instead of finishing, so a later
+    /// edit can start a new playlist. Default false ([`Decision::PlaylistEnded`]).
+    pub idle_after_end: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -118,6 +124,8 @@ impl Default for SchedulerConfig {
             take_timeout_ns: 3_000_000_000,
             scte35: None,
             timeline_origin_unix_ns: None,
+            allow_idle: false,
+            idle_after_end: false,
         }
     }
 }
@@ -638,6 +646,8 @@ pub struct Scheduler {
     cues: BTreeMap<(u64, usize), CueRec>,
     /// Slots for which a `ForceIdr` at the item start was already emitted.
     idr_started: Vec<u64>,
+    /// Parked: nothing to play (empty or ended playlist); an edit with items starts it.
+    idle_wait: bool,
     warm: bool,
     /// An item has been announced on air at least once.
     item_started: bool,
@@ -713,8 +723,13 @@ struct CueRec {
 impl Scheduler {
     /// Create a scheduler for a playlist (validated here).
     pub fn new(playlist: Playlist, cfg: SchedulerConfig) -> Result<Self, PlaylistError> {
-        playlist.validate()?;
+        if cfg.allow_idle {
+            playlist.validate_allow_empty()?;
+        } else {
+            playlist.validate()?;
+        }
         let durations = playlist.item_durations_ns()?;
+        let idle_wait = playlist.items.is_empty();
         Ok(Self {
             playlist,
             durations,
@@ -735,6 +750,7 @@ impl Scheduler {
             last_now: i64::MIN,
             zero_run: 0,
             loop_announced: None,
+            idle_wait,
         })
     }
 
@@ -829,7 +845,7 @@ impl Scheduler {
         let mut out = Vec::new();
         match event {
             Event::Start { index } => {
-                if self.phase == Phase::Idle {
+                if self.phase == Phase::Idle && !self.idle_wait {
                     self.base_index = index.min(self.playlist.items.len() - 1) as i64;
                     self.phase = Phase::WaitingFirst;
                     self.advance(now, &mut out);
@@ -869,7 +885,10 @@ impl Scheduler {
                 self.enforce_hard_time(now, &mut out);
             }
             Event::Stop => {
-                if matches!(self.phase, Phase::WaitingFirst | Phase::Running) {
+                if matches!(self.phase, Phase::WaitingFirst | Phase::Running)
+                    || (self.phase == Phase::Idle && self.idle_wait)
+                {
+                    self.idle_wait = false;
                     self.phase = Phase::Stopped;
                     self.current = None;
                     self.slots.clear();
@@ -1085,6 +1104,27 @@ impl Scheduler {
         } else {
             Vec::new()
         };
+        if self.idle_wait {
+            // Parked: the edited playlist replaces whatever was there and starts from its first item.
+            self.playlist = new;
+            self.durations = self
+                .playlist
+                .item_durations_ns()
+                .unwrap_or_else(|_| vec![0; self.playlist.items.len()]);
+            self.idle_wait = false;
+            self.phase = Phase::WaitingFirst;
+            self.warm = false;
+            self.item_started = false;
+            self.zero_run = 0;
+            self.base_index = -(self.next_seq as i64);
+            self.slots.clear();
+            self.slot_item.clear();
+            self.applied(now, request_id, EffectKind::None, None, None, out);
+            self.advance(now, out);
+            self.pump_resolve(now, out);
+            self.enforce_hard_time(now, out);
+            return;
+        }
         let touched = crate::edit::touched_frozen(&self.playlist, &new, &view);
         let old = std::mem::replace(&mut self.playlist, new);
         self.durations = self
@@ -1242,6 +1282,9 @@ impl Scheduler {
         out: &mut Vec<Decision>,
     ) {
         self.catch_up(now, true, out);
+        if self.idle_wait {
+            return self.reject(request_id, Self::invalid("playlist is idle"), out);
+        }
         if let Err(r) = self.check_revision(if_match) {
             return self.reject(request_id, r, out);
         }
@@ -2343,6 +2386,17 @@ impl Scheduler {
     }
 
     fn finish(&mut self, at: i64, reason: EndReason, out: &mut Vec<Decision>) {
+        if reason == EndReason::Completed && self.cfg.idle_after_end {
+            // Keep the output alive: the engine fills until an edit starts a new playlist.
+            self.phase = Phase::Idle;
+            self.idle_wait = true;
+            self.current = None;
+            self.slots.clear();
+            self.slot_item.clear();
+            self.pending_take = None;
+            self.live = None;
+            return;
+        }
         self.phase = Phase::Finished;
         self.current = None;
         self.slots.clear();

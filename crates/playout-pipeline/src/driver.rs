@@ -171,7 +171,11 @@ impl<R: ClipResolver> SchedulerDriver<R> {
         sched_cfg
             .validate()
             .map_err(|e| anyhow::anyhow!("invalid scheduler config: {e}"))?;
-        playlist.validate()?;
+        if sched_cfg.allow_idle {
+            playlist.validate_allow_empty()?;
+        } else {
+            playlist.validate()?;
+        }
         let cfg = Arc::new(cfg);
         let (tx, rx) = channel::<Msg>();
         {

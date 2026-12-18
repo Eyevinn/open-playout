@@ -764,6 +764,253 @@
           }
         }
       }
+    },
+    "/monitor": {
+      "get": {
+        "summary": "Static confidence-monitor viewer page",
+        "operationId": "getMonitorPage",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "text/html"
+          },
+          "404": {
+            "description": "WHEP_ENABLED=false"
+          }
+        }
+      }
+    },
+    "/monitor/status": {
+      "get": {
+        "summary": "Monitor status: viewers, capacity, drops, restarts, sessions, turn_protocols, recent_closes [{id, reason, age_s}] (no credentials, no viewer addresses)",
+        "operationId": "getMonitorStatus",
+        "responses": {
+          "200": {
+            "description": "Monitor status"
+          },
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/whep": {
+      "options": {
+        "summary": "WHEP discovery and CORS preflight: ice-server Link headers (credentials only when no token is required), Accept-Post, X-Ice-Transport-Policy",
+        "operationId": "optionsWhep",
+        "security": [],
+        "responses": {
+          "204": {
+            "description": "No content"
+          }
+        }
+      },
+      "post": {
+        "summary": "WHEP: SDP offer (application/sdp) -> 201 + SDP answer, Location, ETag, ice-server Link headers with credentials, Accept-Patch",
+        "operationId": "postWhep",
+        "responses": {
+          "201": {
+            "description": "application/sdp answer"
+          },
+          "400": {
+            "description": "invalid_offer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "no_common_codec",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "monitor_full (with Retry-After) / monitor_disabled / not_ready",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "ice_gather_timeout",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/whep/{id}": {
+      "patch": {
+        "summary": "Trickle ICE candidates (204); application/trickle-ice-sdpfrag. ICE restart (changed ice-ufrag/ice-pwd) is not supported (501): open a new session with POST /whep",
+        "operationId": "patchWhep",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Candidates accepted"
+          },
+          "501": {
+            "description": "not_implemented: ICE restart is not supported by webrtcbin 1.28; reconnect with a fresh POST /whep",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_offer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown_session",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_offer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Tear down the viewer session",
+        "operationId": "deleteWhep",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Closed"
+          },
+          "401": {
+            "description": "unauthorized: missing/invalid bearer token (only when CONTROL_API_TOKEN is set)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "unknown_session",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -808,7 +1055,14 @@
               "unsupported",
               "unknown_item",
               "not_implemented",
-              "not_ready"
+              "not_ready",
+              "invalid_offer",
+              "no_common_codec",
+              "monitor_full",
+              "monitor_disabled",
+              "ice_gather_timeout",
+              "unknown_session",
+              "unsupported_media_type"
             ]
           },
           "detail": {

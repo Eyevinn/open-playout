@@ -1,0 +1,18 @@
+[package]
+name = "whep-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Standalone headless WHEP test client + mock WHEP server for Open Playout M4 QA (not part of the product workspace)"
+
+[workspace]
+
+[dependencies]
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+gstreamer-audio = "0.23"
+gstreamer-webrtc = "0.23"
+gstreamer-sdp = "0.23"
+serde_json = "1"

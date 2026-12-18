@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Playout monitor</title>
+<style>
+  body { margin: 0; background: #111; color: #ddd; font: 14px/1.4 system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 12px; }
+  video { width: 100%; background: #000; aspect-ratio: 16 / 9; }
+  #bar { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+  button { background: #2a2a2a; color: #eee; border: 1px solid #444; padding: 4px 12px; cursor: pointer; }
+  #status { font-family: ui-monospace, monospace; }
+  .ok { color: #6c6; } .bad { color: #e66; } .warn { color: #ec6; }
+</style>
+</head>
+<body>
+<main>
+  <video id="v" autoplay muted playsinline controls></video>
+  <div id="bar">
+    <button id="stop">Stop</button>
+    <button id="unmute">Unmute</button>
+    <span id="status">idle</span>
+  </div>
+</main>
+<script>
+"use strict";
+(function () {
+  var WHEP = "/whep";
+  var params = new URLSearchParams(location.search);
+  var hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+  var token = hash.get("token");
+  var forceRelay = params.get("relay") === "1";
+  var video = document.getElementById("v");
+  var statusEl = document.getElementById("status");
+
+  var pc = null, resourceUrl = null, stopped = false, retryTimer = null, statsTimer = null;
+  var attempt = 0, generation = 0, lastBytes = 0, lastFrames = 0, lastTs = 0, lastFrameAt = 0;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || "";
+  }
+
+  function authHeaders(extra) {
+    var h = extra || {};
+    if (token) h["Authorization"] = "Bearer " + token;
+    return h;
+  }
+
+  // Parse `Link: <turn:h:3478?transport=tcp>; rel="ice-server"; username="u"; credential="c"`.
+  // Header values may be comma-joined by the browser, so split on commas that start a new `<...>`.
+  function parseLinks(header) {
+    var servers = [];
+    if (!header) return servers;
+    var parts = header.split(/,\s*(?=<)/);
+    parts.forEach(function (part) {
+      var m = /^\s*<([^>]*)>(.*)$/.exec(part);
+      if (!m) return;
+      var attrs = {};
+      var re = /;\s*([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/g, a;
+      while ((a = re.exec(m[2])) !== null) {
+        attrs[a[1].toLowerCase()] = (a[2] !== undefined ? a[2].replace(/\\(.)/g, "$1") : a[3]);
+      }
+      if ((attrs.rel || "").toLowerCase() !== "ice-server") return;
+      var s = { urls: [m[1]] };
+      if (attrs.username !== undefined) s.username = attrs.username;
+      if (attrs.credential !== undefined) s.credential = attrs.credential;
+      servers.push(s);
+    });
+    return servers;
+  }
+
+  function cleanup(sendDelete) {
+    clearInterval(statsTimer);
+    statsTimer = null;
+    if (sendDelete && resourceUrl) {
+      try {
+        fetch(resourceUrl, { method: "DELETE", headers: authHeaders(), keepalive: true }).catch(function () {});
+      } catch (e) { /* ignore */ }
+    }
+    resourceUrl = null;
+    if (pc) {
+      pc.onconnectionstatechange = null;
+      pc.onicecandidate = null;
+      try { pc.close(); } catch (e) { /* ignore */ }
+      pc = null;
+    }
+  }
+
+  function scheduleRetry(why, retryAfterS) {
+    if (stopped) return;
+    cleanup(true);
+    attempt += 1;
+    // Exponential backoff 1 s .. 30 s, never faster than 1 retry/s; honour Retry-After.
+    var delay = Math.min(30000, 1000 * Math.pow(2, Math.min(attempt - 1, 5)));
+    if (retryAfterS) delay = Math.max(delay, retryAfterS * 1000);
+    setStatus(why + "; retrying in " + Math.round(delay / 1000) + " s", "warn");
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, delay);
+  }
+
+  async function connect() {
+    if (stopped) return;
+    var gen = ++generation;
+    cleanup(false);
+    setStatus("connecting", "warn");
+    try {
+      // Same-origin OPTIONS with the bearer: the server then includes TURN credentials (a token-less
+      // OPTIONS, e.g. a CORS preflight, never carries them).
+      var opt = await fetch(WHEP, { method: "OPTIONS", headers: authHeaders() });
+      var policy = (opt.headers.get("X-Ice-Transport-Policy") || "all").toLowerCase();
+      var iceServers = parseLinks(opt.headers.get("Link"));
+      var relay = forceRelay || policy === "relay";
+      var cfg = { iceServers: iceServers, iceTransportPolicy: relay ? "relay" : "all", bundlePolicy: "max-bundle" };
+
+      var peer = new RTCPeerConnection(cfg);
+      pc = peer;
+      peer.addTransceiver("video", { direction: "recvonly" });
+      peer.addTransceiver("audio", { direction: "recvonly" });
+      peer.ontrack = function (ev) {
+        if (video.srcObject !== ev.streams[0]) video.srcObject = ev.streams[0];
+      };
+
+      var pending = [];
+      var ended = false;
+      function sendFrag(frag) {
+        return fetch(resourceUrl, {
+          method: "PATCH",
+          headers: authHeaders({ "Content-Type": "application/trickle-ice-sdpfrag" }),
+          body: frag
+        }).then(function (r) {
+          // 404: session gone; 501: ICE restart unsupported. Either way a fresh POST is the answer.
+          if ((r.status === 404 || r.status === 501) && peer === pc && !stopped) scheduleRetry("session lost (" + r.status + ")");
+        }).catch(function () {});
+      }
+      function flush() {
+        if (!resourceUrl) return;
+        while (pending.length) sendFrag(pending.shift());
+      }
+      peer.onicecandidate = function (ev) {
+        var frag;
+        if (ev.candidate) {
+          frag = "a=ice-ufrag:" + ufrag(peer) + "\r\na=ice-pwd:" + pwd(peer) + "\r\nm=" + (ev.candidate.sdpMid === "1" ? "audio" : "video") +
+            " 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:" + ev.candidate.sdpMid + "\r\na=" + ev.candidate.candidate + "\r\n";
+        } else if (!ended) {
+          ended = true;
+          frag = "a=end-of-candidates\r\n";
+        } else return;
+        pending.push(frag);
+        flush();
+      };
+      peer.onconnectionstatechange = function () {
+        if (gen !== generation || stopped) return;
+        var st = peer.connectionState;
+        if (st === "connected") { attempt = 0; setStatus("connected", "ok"); }
+        else if (st === "failed" || st === "closed") scheduleRetry("connection " + st);
+        else if (st === "disconnected") setStatus("disconnected", "warn");
+        else setStatus(st, "warn");
+      };
+
+      var offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      var headers = authHeaders({ "Content-Type": "application/sdp" });
+      var resp = await fetch(WHEP, { method: "POST", headers: headers, body: offer.sdp });
+      if (gen !== generation || stopped) { return; }
+      if (resp.status === 503) {
+        var ra = parseInt(resp.headers.get("Retry-After") || "0", 10) || 0;
+        return scheduleRetry("server busy (503)", ra);
+      }
+      if (resp.status === 401) { stopped = true; cleanup(false); return setStatus("unauthorized: add #token=... to the URL", "bad"); }
+      if (resp.status !== 201) {
+        return scheduleRetry("server error " + resp.status);
+      }
+      resourceUrl = new URL(resp.headers.get("Location"), location.href).toString();
+      var answer = await resp.text();
+      await peer.setRemoteDescription({ type: "answer", sdp: answer });
+      flush();
+      lastTs = 0; lastFrameAt = Date.now();
+      statsTimer = setInterval(function () { pollStats(peer, gen); }, 1000);
+    } catch (e) {
+      scheduleRetry("error: " + (e && e.message ? e.message : e));
+    }
+  }
+
+  // Minimal ICE credentials for sdpfrag: taken from the local description.
+  function ufrag(peer) { var m = /a=ice-ufrag:(\S+)/.exec(peer.localDescription.sdp); return m ? m[1] : ""; }
+  function pwd(peer) { var m = /a=ice-pwd:(\S+)/.exec(peer.localDescription.sdp); return m ? m[1] : ""; }
+
+  async function pollStats(peer, gen) {
+    if (gen !== generation || peer !== pc) return;
+    try {
+      var report = await peer.getStats();
+      var pair = null, bytes = 0, frames = 0, ts = 0, byId = {};
+      report.forEach(function (r) { byId[r.id] = r; });
+      report.forEach(function (r) {
+        if (r.type === "transport" && r.selectedCandidatePairId) pair = byId[r.selectedCandidatePairId];
+        if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded" && !pair) pair = r;
+        if (r.type === "inbound-rtp" && r.kind === "video") {
+          bytes = r.bytesReceived || 0; frames = r.framesDecoded || 0; ts = r.timestamp;
+        }
+      });
+      var pairText = "?";
+      if (pair) {
+        var l = byId[pair.localCandidateId], rm = byId[pair.remoteCandidateId];
+        pairText = (l ? l.candidateType : "?") + "/" + (rm ? rm.candidateType : "?");
+        if (l && l.candidateType === "relay") pairText += "/" + (l.relayProtocol || "?");
+      }
+      var kbps = 0, fps = 0;
+      if (lastTs && ts > lastTs) {
+        var dt = (ts - lastTs) / 1000;
+        kbps = Math.round((bytes - lastBytes) * 8 / dt / 1000);
+        fps = Math.round((frames - lastFrames) / dt);
+      }
+      if (frames > lastFrames) lastFrameAt = Date.now();
+      lastBytes = bytes; lastFrames = frames; lastTs = ts;
+      var frozen = Date.now() - lastFrameAt > 4000;
+      setStatus(peer.connectionState + " (" + pairText + ") " + kbps + " kbit/s " + fps + " fps" + (frozen ? " FROZEN" : ""),
+        frozen ? "bad" : (peer.connectionState === "connected" ? "ok" : "warn"));
+      if (frozen && peer.connectionState === "connected" && Date.now() - lastFrameAt > 15000) scheduleRetry("video frozen");
+    } catch (e) { /* ignore transient stats errors */ }
+  }
+
+  document.getElementById("stop").onclick = function () {
+    stopped = true;
+    clearTimeout(retryTimer);
+    cleanup(true);
+    video.srcObject = null;
+    setStatus("stopped");
+  };
+  document.getElementById("unmute").onclick = function () { video.muted = false; video.play().catch(function () {}); };
+  window.addEventListener("pagehide", function () { stopped = true; cleanup(true); });
+
+  connect();
+})();
+</script>
+</body>
+</html>

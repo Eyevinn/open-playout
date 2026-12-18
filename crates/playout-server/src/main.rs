@@ -2,6 +2,7 @@
 
 mod control;
 mod resolver;
+mod whep;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -51,21 +52,29 @@ enum Command {
     },
     /// Play a playlist of TAMS references in sequence as continuous MPEG-TS over SRT (caller mode).
     Run {
-        /// Playlist JSON (see examples/playlist.json).
+        /// Playlist JSON file (see examples/playlist.json). Alternatives: `--playlist-json`,
+        /// `--playlist-url`. With none of them the playlist must be allowed to start empty
+        /// (`PLAYOUT_ALLOW_EMPTY`).
         #[arg(long)]
-        playlist: PathBuf,
+        playlist: Option<PathBuf>,
+        /// Initial playlist as inline JSON.
+        #[arg(long, env = "PLAYOUT_PLAYLIST_JSON", hide_env_values = true)]
+        playlist_json: Option<String>,
+        /// Initial playlist fetched from this http(s) URL at startup.
+        #[arg(long, env = "PLAYOUT_PLAYLIST_URL", hide_env_values = true)]
+        playlist_url: Option<String>,
         /// SRT destination, caller mode only.
         #[arg(long, env = "PLAYOUT_SRT_URI", hide_env_values = true)]
         srt_uri: String,
         /// Program format WIDTHxHEIGHT@FPS (audio is 48 kHz stereo).
-        #[arg(long, default_value = "1280x720@25")]
+        #[arg(long, env = "PLAYOUT_FORMAT", default_value = "1280x720@25")]
         format: ProgramFormat,
-        #[arg(long, default_value_t = 4000)]
+        #[arg(long, env = "PLAYOUT_VIDEO_BITRATE_KBPS", default_value_t = 4000)]
         video_bitrate: u32,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, env = "PLAYOUT_AUDIO_BITRATE_KBPS", default_value_t = 128)]
         audio_bitrate: u32,
         /// Resolve and pre-roll the next item this many seconds before the current ends.
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, env = "PLAYOUT_RESOLVE_AHEAD_S", default_value_t = 10)]
         resolve_ahead: u64,
         /// Seconds of black/silence for an item that cannot be resolved.
         #[arg(long, env = "PLAYOUT_SKIP_FALLBACK", default_value_t = 2)]
@@ -97,6 +106,8 @@ enum Command {
         allow_gateway: Vec<String>,
         #[command(flatten)]
         control: control::ControlArgs,
+        #[command(flatten)]
+        whep: whep::WhepArgs,
     },
 }
 
@@ -109,16 +120,37 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    match run(Cli::parse()).await {
+    let code = match run(Cli::parse()).await {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("{e:#}");
-            ExitCode::from(2)
+            2
         }
-    }
+    };
+    hard_exit(code)
 }
 
-async fn run(cli: Cli) -> Result<ExitCode> {
+/// Ends the process with `code` without running C/GLib teardown.
+///
+/// By now the graceful stop is complete (engine drained, logs written, exit code decided). On Debian
+/// trixie, normal process teardown aborts with SIGTRAP (exit 133) in GLib's threaded resolver
+/// (`gthreadedresolver.c: cancelled_cb` assertion, from the srtsink address lookup), which would turn
+/// a clean `docker stop` into a failure. `_exit` skips atexit handlers and library destructors.
+#[cfg(unix)]
+fn hard_exit(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` has no preconditions; nothing runs after it.
+    unsafe { libc::_exit(code) }
+}
+
+#[cfg(not(unix))]
+fn hard_exit(code: i32) -> ! {
+    std::process::exit(code)
+}
+
+async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Play {
             file,
@@ -146,14 +178,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 bail!("bitrates must be > 0");
             }
             tracing::info!(output = %srt, "starting playout{}", if looping { " (looping)" } else { "" });
+            let mut pcfg = PlayoutConfig::new(program);
+            pcfg.park_on_stop = true;
             let playout =
-                Playout::start(PlayoutConfig::new(program), SingleFile::new(spec, looping))
-                    .context("starting playout")?;
+                Playout::start(pcfg, SingleFile::new(spec, looping)).context("starting playout")?;
 
             drive(playout).await
         }
         Command::Run {
             playlist,
+            playlist_json,
+            playlist_url,
             srt_uri,
             format,
             video_bitrate,
@@ -169,15 +204,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             tams_url,
             osc_service_id,
             control,
+            whep,
         } => {
             if video_bitrate == 0 || audio_bitrate == 0 {
                 bail!("bitrates must be > 0");
             }
             playout_pipeline::init()?;
             let srt = SrtConfig::parse(&srt_uri)?;
-            let text = std::fs::read_to_string(&playlist)
-                .with_context(|| format!("reading {}", playlist.display()))?;
-            let pl = Playlist::from_json(&text).context("invalid playlist")?;
+            let pl = load_playlist(
+                playlist.as_deref(),
+                playlist_json.as_deref(),
+                playlist_url.as_deref(),
+                control.allow_empty,
+            )
+            .await?;
             let auth_header = match tams_auth_header.as_deref().map(str::to_ascii_lowercase) {
                 None => None,
                 Some(h) => Some(match h.as_str() {
@@ -220,6 +260,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let mut program = ProgramConfig::new(format, Output::Srt(srt.clone()));
             program.video_bitrate_kbps = video_bitrate;
             program.audio_bitrate_kbps = audio_bitrate;
+            program.monitor = whep.monitor_config()?;
+            // Fail fast on bad WHEP/TURN settings, before the output is touched.
+            let whep_shims = whep.start_shims().await?;
             if control.scte35_enabled {
                 program.scte35 = Some(playout_pipeline::Scte35Out {
                     pid: control.scte35_pid,
@@ -230,8 +273,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 output = %srt, playlist = %pl.id, revision = pl.revision, items = pl.items.len(),
                 looping = pl.loop_playlist, "starting playlist playout"
             );
-            let playout = Playout::start_commanded(PlayoutConfig::new(program))
-                .context("starting playout")?;
+            let mut pcfg = PlayoutConfig::new(program);
+            pcfg.park_on_stop = true;
+            let playout = Playout::start_commanded(pcfg).context("starting playout")?;
             let (driver, controller) = SchedulerDriver::start(
                 &playout,
                 sched_cfg,
@@ -241,11 +285,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             )
             .context("starting scheduler driver")?;
             // HTTP control API. A bind failure must not stop the output.
+            let whep_wiring = whep.wiring(playout.monitor(), whep_shims)?;
             let http_args = control.clone();
             let ctl = Arc::new(controller);
             let ctl_http = ctl.clone();
             tokio::spawn(async move {
-                if let Err(e) = control::serve(&http_args, Some(ctl_http)).await {
+                if let Err(e) = control::serve(&http_args, Some(ctl_http), whep_wiring).await {
                     tracing::error!("{e:#}; continuing without the HTTP control API");
                 }
             });
@@ -264,22 +309,119 @@ fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Run until the output finishes or Ctrl-C, logging status periodically.
-async fn drive(playout: Playout) -> Result<ExitCode> {
+/// Resolves on Ctrl-C (SIGINT) or SIGTERM (container stop).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot install the SIGTERM handler: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Initial playlist: file, inline JSON or URL (in that order). With none of them an empty playlist
+/// is used if `allow_empty`, otherwise it is an error.
+async fn load_playlist(
+    path: Option<&std::path::Path>,
+    json: Option<&str>,
+    url: Option<&str>,
+    allow_empty: bool,
+) -> Result<Playlist> {
+    let text = if let Some(p) = path {
+        std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?
+    } else if let Some(j) = json.filter(|j| !j.trim().is_empty()) {
+        j.to_string()
+    } else if let Some(u) = url.filter(|u| !u.trim().is_empty()) {
+        fetch_playlist(u).await?
+    } else if allow_empty {
+        return Ok(empty_playlist());
+    } else {
+        bail!("no playlist: set --playlist, PLAYOUT_PLAYLIST_JSON or PLAYOUT_PLAYLIST_URL (or PLAYOUT_ALLOW_EMPTY=true)");
+    };
+    let pl = if allow_empty {
+        Playlist::from_json_allow_empty(&text)
+    } else {
+        Playlist::from_json(&text)
+    };
+    pl.context("invalid playlist")
+}
+
+fn empty_playlist() -> Playlist {
+    Playlist {
+        id: "playlist".into(),
+        revision: 1,
+        name: None,
+        loop_playlist: false,
+        items: vec![],
+    }
+}
+
+/// GET the playlist (20 s timeout, 3 attempts). The URL is never logged (it may carry a token).
+async fn fetch_playlist(url: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let mut last = String::new();
+    for attempt in 1..=3u64 {
+        match client
+            .get(url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => match r.text().await {
+                Ok(t) => return Ok(t),
+                Err(e) => last = e.without_url().to_string(),
+            },
+            Err(e) => last = e.without_url().to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+    }
+    bail!("could not fetch PLAYOUT_PLAYLIST_URL: {last}")
+}
+
+/// Run until the output finishes or Ctrl-C/SIGTERM, logging status periodically.
+async fn drive(playout: Playout) -> Result<i32> {
     let status = playout.status_handle();
-    let ctrl_c = tokio::signal::ctrl_c();
+    let ctrl_c = shutdown_signal();
     tokio::pin!(ctrl_c);
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut last_log = std::time::Instant::now();
+    let mut stopping: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
-            _ = &mut ctrl_c => {
-                tracing::info!("Ctrl-C: draining and shutting down");
+            _ = &mut ctrl_c, if stopping.is_none() => {
+                tracing::info!("shutdown signal: draining and shutting down");
                 playout.stop();
-                break;
+                stopping = Some(std::time::Instant::now());
             }
             _ = tick.tick() => {
-                if playout.is_finished() { break; }
+                // The engine thread is parked after it stops (`park_on_stop`), so the state, not the
+                // thread, tells that it is done.
+                if matches!(
+                    status.snapshot().state,
+                    playout_pipeline::PlayState::Stopped | playout_pipeline::PlayState::Finished
+                ) {
+                    break;
+                }
+                if stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) {
+                    tracing::warn!("engine did not stop within 20 s; exiting anyway");
+                    break;
+                }
                 if last_log.elapsed() >= Duration::from_secs(10) {
                     last_log = std::time::Instant::now();
                     let s = status.snapshot();
@@ -294,7 +436,10 @@ async fn drive(playout: Playout) -> Result<ExitCode> {
             }
         }
     }
-    let final_status = tokio::task::spawn_blocking(move || playout.wait()).await?;
+    let final_status = status.snapshot();
+    // Dropping `Playout` would join the parked engine thread; the process ends right after this
+    // (`hard_exit`), without the pipeline teardown that can abort inside GLib.
+    std::mem::forget(playout);
     tracing::info!(
         completed = final_status.clips_completed,
         failed = final_status.clips_failed,
@@ -302,9 +447,51 @@ async fn drive(playout: Playout) -> Result<ExitCode> {
         fill_frames = final_status.fill_video_frames,
         "playout finished"
     );
-    Ok(if final_status.clips_failed > 0 {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(if final_status.clips_failed > 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_playlist_needs_the_flag() {
+        assert!(load_playlist(None, None, None, false).await.is_err());
+        let p = load_playlist(None, None, None, true).await.unwrap();
+        assert!(p.items.is_empty());
+        let p = load_playlist(None, Some(r#"{"id":"x","items":[]}"#), None, true)
+            .await
+            .unwrap();
+        assert!(p.items.is_empty());
+        assert!(
+            load_playlist(None, Some(r#"{"id":"x","items":[]}"#), None, false)
+                .await
+                .is_err(),
+            "default stays: playlist has no items"
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_json_playlist_is_loaded() {
+        let j = r#"{"id":"x","items":[{"id":"a","tams":{"store":"http://localhost:1","flow_id":"00000000-0000-0000-0000-000000000001","timerange":"[0:0_5:0)"}}]}"#;
+        let p = load_playlist(None, Some(j), None, false).await.unwrap();
+        assert_eq!(p.items.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_a_graceful_shutdown_signal() {
+        let waiter = tokio::spawn(shutdown_signal());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pid = std::process::id().to_string();
+        let st = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("shutdown_signal resolves on SIGTERM")
+            .unwrap();
+    }
 }

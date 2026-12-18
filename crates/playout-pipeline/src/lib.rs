@@ -13,6 +13,7 @@ pub mod driver;
 pub mod engine;
 pub mod format;
 pub mod http;
+pub mod monitor;
 pub mod playlist;
 pub mod program;
 mod queue;
@@ -30,6 +31,7 @@ pub use engine::{
 };
 pub use format::ProgramFormat;
 pub use http::{redact_text, redact_url, HttpConfig, UrlRefresh};
+pub use monitor::{MonitorConfig, MonitorHandle};
 pub use playlist::{ClipResolver, ResolveError};
 pub use program::{Output, ProgramConfig, ProgramPipeline, Scte35Out};
 pub use segment::{

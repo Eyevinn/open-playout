@@ -93,6 +93,8 @@ pub struct ControlConfig {
     /// `CONTROL_API_TOKEN`: when set, control routes require `Authorization: Bearer <token>`.
     /// Never logged (no `Debug` derive on purpose).
     pub token: Option<Arc<str>>,
+    /// WHEP confidence monitor (M4); `None` = not mounted (monitor disabled or not wired).
+    pub whep: Option<crate::whep::WhepWiring>,
 }
 
 impl ControlConfig {
@@ -131,9 +133,15 @@ pub fn router<C: PlayoutControl>(cfg: &ControlConfig, control: Option<Arc<C>>) -
         .route("/ready", get(ready::<C>))
         .route("/version", get(version));
 
-    protected
-        .merge(platform)
-        .with_state(state)
+    let mut app = protected.merge(platform);
+    if let Some(w) = &cfg.whep {
+        app = app.merge(crate::whep::router(
+            w.cfg.clone(),
+            w.monitor.clone(),
+            cfg.token.clone(),
+        ));
+    }
+    app.with_state(state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(from_fn(auth::log_and_normalize))
 }

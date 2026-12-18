@@ -171,6 +171,9 @@ class Ctx:
         if "scte35" in need:
             e.setdefault("SCTE35_NULL_INTERVAL_MS", "2000")  # heartbeat so PID 500 is never absent for long (tr.pid_error)
         e.update(env or {})
+        if os.environ.get("E2E_M4_VIEWER"):  # M4 regression: a WHEP viewer connected during the scenario (host candidates over loopback)
+            e.setdefault("WHEP_ICE_LOOPBACK", "1")
+            e.setdefault("WHEP_ICE_TRANSPORT_POLICY", "all")
         self.server_log = os.path.join(self.d, "server.log")
         self.server = self.spawn(SERVER + ["run", "--playlist", os.path.join(self.d, "playlist.json"), "--srt-uri",
                                            f"srt://127.0.0.1:{self.srt_port}?streamid={STREAMID}"], env=e,
@@ -199,6 +202,12 @@ class Ctx:
                 self.kill(self.server)
                 raise Skip("control API not implemented yet (GET /status did not answer 200 with timeline_origin_unix_ns)")
         threading.Thread(target=self._poll_events, daemon=True).start()
+        if os.environ.get("E2E_M4_VIEWER"):
+            cl = os.environ.get("WHEP_CLIENT") or os.path.join(ROOT, "tests", "whep-client", "target", "debug", "whep-client")
+            cmd = [cl, "view", "--url", f"http://127.0.0.1:{self.http_port}", "--policy", "all", "--loopback", "--hold", os.environ.get("E2E_M4_VIEWER_HOLD", "40")]
+            if control_token:
+                cmd += ["--token", control_token]
+            self.viewer = self.spawn(cmd, stdout=open(os.path.join(self.d, "viewer.json"), "w"), stderr=subprocess.DEVNULL)
         v = Control(self.ctl.base).request("GET", "/version")
         if v.status == 200 and isinstance(v.json, dict) and isinstance(v.json.get("features"), list) and not (feats == "all"):
             for n in need:

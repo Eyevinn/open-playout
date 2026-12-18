@@ -7,12 +7,16 @@ version.workspace = true
 playout-core = { path = "../playout-core" }
 tokio.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
 gstreamer-audio.workspace = true
 gstreamer-pbutils.workspace = true
+gstreamer-webrtc.workspace = true
+gstreamer-sdp.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -21,3 +25,7 @@ gstreamer-mpegts-sys = { version = "0.23", features = ["v1_20"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# Fault injection for the isolation tests (PLAYOUT_MONITOR_FAULT); always on in debug builds, never in release images.
+monitor-fault = []

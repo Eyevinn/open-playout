@@ -17,6 +17,7 @@
 //! monitor branch tees off after the muxer.
 
 use crate::format::ProgramFormat;
+use crate::monitor::{MonitorConfig, MonitorHandle, MonitorTap};
 use crate::srt::SrtConfig;
 use crate::status::{OutputState, StatusHandle};
 use anyhow::{anyhow, Context, Result};
@@ -99,6 +100,8 @@ pub struct ProgramConfig {
     pub reconnect_delay: Duration,
     /// SCTE-35 PID and heartbeat (None = off).
     pub scte35: Option<Scte35Out>,
+    /// WHEP confidence monitor settings (M4).
+    pub monitor: MonitorConfig,
 }
 
 impl ProgramConfig {
@@ -122,6 +125,7 @@ impl ProgramConfig {
                 .unwrap_or(140),
             reconnect_delay: Duration::from_secs(1),
             scte35: None,
+            monitor: MonitorConfig::default(),
         }
     }
 
@@ -149,6 +153,8 @@ pub struct ProgramPipeline {
     vmux_pad: Option<gst::Pad>,
     scte_pid: Option<u16>,
     format: ProgramFormat,
+    monitor_tap: MonitorTap,
+    monitor: MonitorHandle,
     shared: Arc<Shared>,
     status: StatusHandle,
     supervisor: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -373,6 +379,7 @@ impl ProgramPipeline {
             });
         }
         let vmux_pad = vcaps.static_pad("src").and_then(|p| p.peer());
+        let (monitor_tap, monitor) = crate::monitor::create(&cfg.monitor, &f);
         Ok(Self {
             pipeline,
             video,
@@ -381,6 +388,8 @@ impl ProgramPipeline {
             vmux_pad,
             scte_pid: cfg.scte35.map(|c| c.pid),
             format: f,
+            monitor_tap,
+            monitor,
             shared: Arc::new(Shared {
                 epoch: AtomicU64::new(0),
                 playing: AtomicBool::new(false),
@@ -455,7 +464,18 @@ impl ProgramPipeline {
     }
 
     pub fn push_video(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {
-        self.video.push_buffer(buf).map(|_| ())
+        // The tap gets a ref-counted copy after the program push; it is non-blocking and infallible (M4 D2).
+        let tap_copy = buf.clone();
+        let r = self.video.push_buffer(buf).map(|_| ());
+        if r.is_ok() {
+            self.monitor_tap.offer_video(&tap_copy);
+        }
+        r
+    }
+
+    /// Handle of the WHEP monitor (M4); always valid, answers `Disabled` when turned off.
+    pub fn monitor(&self) -> MonitorHandle {
+        self.monitor.clone()
     }
 
     /// Ask the encoder for an IDR (with SPS/PPS) at the video frame whose running time is `at`
@@ -499,7 +519,12 @@ impl ProgramPipeline {
     }
 
     pub fn push_audio(&self, buf: gst::Buffer) -> Result<(), gst::FlowError> {
-        self.audio.push_buffer(buf).map(|_| ())
+        let tap_copy = buf.clone();
+        let r = self.audio.push_buffer(buf).map(|_| ());
+        if r.is_ok() {
+            self.monitor_tap.offer_audio(&tap_copy);
+        }
+        r
     }
 
     /// Queued bytes in the video appsrc (diagnostics / overload detection).

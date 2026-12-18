@@ -52,6 +52,14 @@ pub struct ControlArgs {
     /// SCTE-35 heartbeat (`splice_null`) interval in ms so the PID is never silent (0 = none).
     #[arg(long, env = "SCTE35_NULL_INTERVAL_MS", default_value_t = 2_000)]
     pub scte35_null_interval_ms: u64,
+    /// Accept an empty (or absent) initial playlist: the output runs black/silence until
+    /// `PUT /playlist` supplies items. Default off ("playlist has no items" is an error).
+    #[arg(long, env = "PLAYOUT_ALLOW_EMPTY", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub allow_empty: bool,
+    /// With `loop: false`, keep the SRT output alive (black/silence) and the API up when the
+    /// playlist ends instead of exiting 0. Default off.
+    #[arg(long, env = "PLAYOUT_IDLE_AFTER_END", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub idle_after_end: bool,
 }
 
 impl ControlArgs {
@@ -90,6 +98,8 @@ impl ControlArgs {
                 preroll_ns: ms(self.scte35_preroll_ms),
             }),
             timeline_origin_unix_ns: Some(timeline_origin_unix_ns),
+            allow_idle: self.allow_empty,
+            idle_after_end: self.idle_after_end,
             ..SchedulerConfig::default()
         };
         cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
@@ -104,14 +114,20 @@ impl ControlArgs {
                 .as_deref()
                 .filter(|t| !t.is_empty())
                 .map(Arc::from),
+            whep: None,
         }
     }
 }
 
 /// Bind and serve the HTTP API until the task is dropped. Logs the "no token" warning at startup.
 /// A bind failure is returned to the caller, which should log it and keep the playout running.
-pub async fn serve<C: PlayoutControl>(args: &ControlArgs, control: Option<Arc<C>>) -> Result<()> {
-    let cfg = args.control_config();
+pub async fn serve<C: PlayoutControl>(
+    args: &ControlArgs,
+    control: Option<Arc<C>>,
+    whep: Option<crate::whep::WhepWiring>,
+) -> Result<()> {
+    let mut cfg = args.control_config();
+    cfg.whep = whep;
     cfg.warn_if_open();
     let addr: SocketAddr = format!("{}:{}", args.control_addr, args.http_port)
         .parse()
@@ -223,6 +239,19 @@ mod tests {
         assert!(a.control_config().token.is_none());
         assert!(a.event_log.is_none());
         assert_eq!(a.scte35_null_interval_ms, 2_000);
+        assert!(!a.allow_empty && !a.idle_after_end);
+        let c = a.scheduler_config((25, 1), 10_000_000_000, 0).unwrap();
+        assert!(!c.allow_idle && !c.idle_after_end);
+    }
+
+    #[test]
+    fn idle_flags_reach_the_scheduler_config() {
+        let a = args(&["--allow-empty", "--idle-after-end", "false"]);
+        assert!(a.allow_empty && !a.idle_after_end);
+        let c = args(&["--allow-empty", "true", "--idle-after-end"])
+            .scheduler_config((25, 1), 1, 0)
+            .unwrap();
+        assert!(c.allow_idle && c.idle_after_end);
     }
 
     #[test]

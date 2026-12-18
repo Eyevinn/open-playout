@@ -225,6 +225,7 @@ async fn call(
 fn app_with(token: Option<&str>, ctl: Arc<Fake>) -> Router {
     let cfg = ControlConfig {
         token: token.map(Arc::from),
+        whep: None,
     };
     router(&cfg, Some(ctl))
 }
@@ -247,13 +248,16 @@ fn openapi_documents_every_route_and_error_code() {
             ops.as_object()
                 .unwrap()
                 .keys()
-                .filter(|k| ["get", "put", "patch", "post", "delete"].contains(&k.as_str()))
+                .filter(|k| {
+                    ["get", "put", "patch", "post", "delete", "options"].contains(&k.as_str())
+                })
                 .map(move |m| (m.to_uppercase(), p.clone()))
                 .collect::<Vec<_>>()
         })
         .collect();
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
+        .chain(crate::whep::WHEP_ROUTES.iter())
         .map(|(m, p)| (m.to_string(), p.to_string()))
         .collect();
     assert_eq!(documented, implemented, "openapi.json and ROUTES differ");

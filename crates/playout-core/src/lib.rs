@@ -251,11 +251,26 @@ impl Playlist {
         Ok(p)
     }
 
+    /// Like [`from_json`](Self::from_json) but an empty `items` list is accepted (idle output).
+    pub fn from_json_allow_empty(s: &str) -> Result<Self, PlaylistError> {
+        let p: Playlist = serde_json::from_str(s)?;
+        p.validate_allow_empty()?;
+        Ok(p)
+    }
+
     /// Validate structure: non-empty, unique non-empty item ids, valid bounded timeranges
     /// with `end > start`, non-nil unique flow ids, http(s) store URLs without embedded
     /// credentials, and sane SCTE-35 cues. Reports the first problem found, in item order.
     /// Does not contact any store.
     pub fn validate(&self) -> Result<(), PlaylistError> {
+        validate::validate_playlist(self)
+    }
+
+    /// Like [`validate`](Self::validate) but an empty playlist is accepted (idle output).
+    pub fn validate_allow_empty(&self) -> Result<(), PlaylistError> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
         validate::validate_playlist(self)
     }
 
