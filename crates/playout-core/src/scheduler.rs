@@ -405,8 +405,21 @@ pub enum Decision {
         slot: SlotRef,
         /// Time.
         at_ns: i64,
-        /// Flow time skipped.
+        /// Flow time skipped (from where starvation began to the new position).
         skipped_ns: i64,
+        /// New flow position (`head - live_delay`) that timeline `at_ns` now maps to.
+        flow_ns: i64,
+    },
+    /// A live item's timeline is anchored to the flow: timeline `at_ns` plays flow position
+    /// `flow_ns`; from there flow time advances 1:1 with the timeline. Emitted when the live item
+    /// has its start position (`[S_`: at once; `live_edge`: once the head is known) and after a resync.
+    LiveAnchor {
+        /// Slot.
+        slot: SlotRef,
+        /// Timeline time (frame aligned).
+        at_ns: i64,
+        /// Flow position (TAI ns).
+        flow_ns: i64,
     },
     /// An edit/take/cut was applied.
     EditApplied {
@@ -618,13 +631,84 @@ pub struct Scheduler {
     /// Item id each requested slot was requested for (to detect stale requests after edits).
     slot_item: BTreeMap<u64, String>,
     pending_take: Option<PendingTake>,
+    live: Option<LiveState>,
+    /// Set by `set_current` for a live item that still needs its first window request.
+    live_start: Option<(u64, usize, i64)>,
+    /// Cues announced so far, by `(slot seq, cue index)`.
+    cues: BTreeMap<(u64, usize), CueRec>,
+    /// Slots for which a `ForceIdr` at the item start was already emitted.
+    idr_started: Vec<u64>,
     warm: bool,
+    /// An item has been announced on air at least once.
+    item_started: bool,
     last_now: i64,
     zero_run: usize,
     loop_announced: Option<u64>,
 }
 
 const OPEN_END: i64 = i64::MAX;
+/// Minimum gap between two window requests of a live item, so a gateway that ignores long-poll
+/// is not hammered (the resolver polls at `PLAYOUT_LIVE_POLL_MS`).
+const LIVE_MIN_REQUEST_GAP_NS: i64 = 250_000_000;
+/// Long-poll hold requested for refill windows.
+const LIVE_WAIT_MS: u64 = 1_000;
+
+/// Sliding-window and starvation state of the live item on air (M3b).
+#[derive(Debug, Clone)]
+struct LiveState {
+    seq: u64,
+    /// Flow position at timeline `anchor_tl`; `None` until known (`live_edge` before the head is seen).
+    anchor_flow: Option<i64>,
+    anchor_tl: i64,
+    /// End of the newest segment seen.
+    head: Option<i64>,
+    /// Listing is complete up to here (flow time).
+    covered_to: i64,
+    outstanding: bool,
+    /// No new request before this timeline time.
+    not_before: i64,
+    /// Starvation start: `(timeline time, flow position when it began)`.
+    starved: Option<(i64, i64)>,
+    /// Head when the starvation began (to see whether new segments arrived since).
+    starved_head: Option<i64>,
+    /// The flow is closed: no more segments will appear.
+    ended: bool,
+    /// A window with segments was received after the anchor was known (the feed can start).
+    got_window: bool,
+    /// The anchor was unknown at creation (head probe): the slot start waits for the first segments.
+    gated: bool,
+    /// A `LiveAnchor` was emitted for this slot (single-source: once when on air, then resyncs).
+    announced: bool,
+    /// At least one window result has been received (before that the head is simply unknown).
+    responded: bool,
+}
+
+impl LiveState {
+    fn playhead(&self, now: i64) -> Option<i64> {
+        self.anchor_flow
+            .map(|a| a.saturating_add(now - self.anchor_tl))
+    }
+}
+
+/// Snapshot of the live item on air (for `GET /status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LiveStatus {
+    /// Flow position currently playing (TAI ns).
+    pub playhead_flow_ns: i64,
+    /// End of the newest segment seen.
+    pub head_ns: Option<i64>,
+    /// Fill is running because the head is behind the playhead.
+    pub starved: bool,
+    /// The flow is closed.
+    pub ended: bool,
+}
+
+/// A cue already announced (sent, or dropped as missed) for a slot.
+#[derive(Debug, Clone)]
+struct CueRec {
+    decision: CueDecision,
+    missed: bool,
+}
 
 impl Scheduler {
     /// Create a scheduler for a playlist (validated here).
@@ -642,7 +726,12 @@ impl Scheduler {
             slots: BTreeMap::new(),
             slot_item: BTreeMap::new(),
             pending_take: None,
+            live: None,
+            live_start: None,
+            cues: BTreeMap::new(),
+            idr_started: Vec::new(),
             warm: false,
+            item_started: false,
             last_now: i64::MIN,
             zero_run: 0,
             loop_announced: None,
@@ -722,6 +811,8 @@ impl Scheduler {
             self.next_transition_ns(),
             self.next_resolve_due_ns(),
             self.next_take_deadline_ns(),
+            self.next_live_wake_ns(),
+            self.next_cue_due_ns(),
         ]
         .into_iter()
         .flatten()
@@ -747,6 +838,9 @@ impl Scheduler {
                 }
             }
             Event::Tick => {
+                if self.phase == Phase::WaitingFirst {
+                    self.advance(now, &mut out);
+                }
                 self.catch_up(now, true, &mut out);
                 self.check_take(now, &mut out);
                 self.catch_up(now, true, &mut out);
@@ -780,6 +874,7 @@ impl Scheduler {
                     self.current = None;
                     self.slots.clear();
                     self.pending_take = None;
+                    self.live = None;
                     out.push(Decision::Stopped { at_ns: now });
                 }
             }
@@ -796,8 +891,17 @@ impl Scheduler {
                 request_id,
                 if_match,
             } => self.on_cut(now, request_id, if_match, &mut out),
-            Event::WindowResolved { .. } | Event::OnAir { .. } => {}
+            Event::WindowResolved { seq, outcome } => {
+                self.catch_up(now, true, &mut out);
+                self.on_window(now, seq, outcome, &mut out);
+                if self.phase == Phase::WaitingFirst {
+                    self.advance(now, &mut out);
+                }
+            }
+            Event::OnAir { .. } => {}
         }
+        self.pump_live(now, &mut out);
+        self.pump_cues(now, &mut out);
         out
     }
 
@@ -1341,6 +1445,554 @@ impl Scheduler {
         self.cut_current(at, t.reason, out);
     }
 
+    // ---- live items (M3b) ------------------------------------------------------------
+
+    /// Slot state of the live item on air, if any: `(playhead flow position, head, starving)`.
+    /// `ControlView.live_head_lag_ns` is `head - playhead` (negative while starved).
+    pub fn live_status(&self, now_ns: i64) -> Option<LiveStatus> {
+        let l = self.live.as_ref()?;
+        let playhead = l.playhead(now_ns)?;
+        Some(LiveStatus {
+            playhead_flow_ns: playhead,
+            head_ns: l.head,
+            starved: l.starved.is_some(),
+            ended: l.ended,
+        })
+    }
+
+    /// Cues announced (sent or scheduled to be sent) whose splice point is still ahead.
+    pub fn pending_cues(&self) -> Vec<CueDecision> {
+        self.cues
+            .values()
+            .filter(|c| !c.missed && c.decision.at_ns > self.last_now)
+            .map(|c| c.decision.clone())
+            .collect()
+    }
+
+    /// The slot of a take that is still waiting for its first frame, if any.
+    pub fn taking(&self) -> Option<SlotRef> {
+        let t = self.pending_take?;
+        self.index_of(t.seq).map(|i| self.slot_ref(t.seq, i))
+    }
+
+    /// Slot reference of slot `seq` (the one on air, or an upcoming one).
+    fn live_slot(&self, seq: u64) -> Option<SlotRef> {
+        if let Some(c) = self.current.as_ref().filter(|c| c.seq == seq) {
+            return Some(self.cur_slot(c));
+        }
+        self.index_of(seq).map(|i| self.slot_ref(seq, i))
+    }
+
+    /// Create the live state of slot `seq` (item `idx`) whose timeline start is `start`, and send its
+    /// first request: the window `[S, S+window_ahead)` for `[S_`, or a head probe for `live_edge`.
+    fn new_live(
+        &self,
+        seq: u64,
+        idx: usize,
+        start: i64,
+        now: i64,
+        out: &mut Vec<Decision>,
+    ) -> LiveState {
+        let item = &self.playlist.items[idx];
+        let range = crate::timerange::TimeRange::parse(&item.tams.timerange).ok();
+        let anchor = if item.tams.live_edge {
+            None
+        } else {
+            range.and_then(|r| r.start_ns)
+        };
+        let mut l = LiveState {
+            seq,
+            anchor_flow: anchor,
+            anchor_tl: start,
+            head: None,
+            covered_to: anchor.unwrap_or(0),
+            outstanding: false,
+            not_before: now,
+            starved: None,
+            starved_head: None,
+            ended: false,
+            got_window: false,
+            gated: anchor.is_none(),
+            announced: false,
+            responded: false,
+        };
+        let req = match anchor {
+            Some(a) => (a, a.saturating_add(self.cfg.window_ahead_ns), None),
+            // Head probe: `from == to` asks only for the head of the flow.
+            None => (0, 0, None),
+        };
+        self.send_window(&mut l, now, req, out);
+        l
+    }
+
+    /// Emit the one `LiveAnchor` of a live slot, once the slot is on air and its anchor is known.
+    fn announce_anchor(&self, l: &mut LiveState, out: &mut Vec<Decision>) {
+        if l.announced || self.current.as_ref().is_none_or(|c| c.seq != l.seq) {
+            return;
+        }
+        if let (Some(a), Some(slot)) = (l.anchor_flow, self.live_slot(l.seq)) {
+            l.announced = true;
+            out.push(Decision::LiveAnchor {
+                slot,
+                at_ns: l.anchor_tl,
+                flow_ns: a,
+            });
+        }
+    }
+
+    fn pump_live(&mut self, now: i64, out: &mut Vec<Decision>) {
+        // The slot went on air: adopt a warm state (prepared one pre-roll ahead) or start fresh.
+        if let Some((seq, idx, start)) = self.live_start.take() {
+            match self.live.take() {
+                Some(mut l) if l.seq == seq => {
+                    // Re-align to the actual start (a live_edge item keeps its live delay, so
+                    // its flow position moves too), then announce the single anchor.
+                    if l.anchor_flow.is_some()
+                        && l.anchor_tl != start
+                        && self.playlist.items[idx].tams.live_edge
+                    {
+                        l.anchor_flow = l.anchor_flow.map(|a| a + (start - l.anchor_tl));
+                    }
+                    l.anchor_tl = start;
+                    self.announce_anchor(&mut l, out);
+                    self.live = Some(l);
+                }
+                _ => {
+                    let mut l = self.new_live(seq, idx, start, now, out);
+                    self.announce_anchor(&mut l, out);
+                    self.live = Some(l);
+                }
+            }
+        }
+        // Warm-up: a live item that is next and already requested gets its probe/first window and
+        // anchor one pre-roll ahead, so the feed is warm at its Start.
+        let cur_seq = self.current.as_ref().map(|c| c.seq);
+        if let Some(l) = &self.live {
+            if Some(l.seq) != cur_seq && l.seq != self.next_seq {
+                let l = self.live.take().expect("checked");
+                if l.outstanding {
+                    out.push(Decision::CancelResolve { seq: l.seq });
+                }
+            }
+        }
+        if self.live.is_none() && self.phase == Phase::WaitingFirst && !self.item_started {
+            // First item of the playlist is live: probe now and hold its start until anchored.
+            let seq = self.next_seq;
+            if let Some(idx) = self.index_of(seq) {
+                // Only live_edge items need the early probe; an item with a known anchor
+                // starts its feed with the slot, as before.
+                if self.slots.contains_key(&seq) && self.playlist.items[idx].tams.live_edge {
+                    let l = self.new_live(seq, idx, now, now, out);
+                    self.live = Some(l);
+                }
+            }
+        }
+        if self.live.is_none() {
+            if let Some(cur) = self.current.as_ref() {
+                let seq = self.next_seq;
+                if cur.end != OPEN_END && self.slots.contains_key(&seq) {
+                    if let Some(idx) = self.index_of(seq) {
+                        if self.playlist.items[idx].tams.is_live() {
+                            let start = cur.end;
+                            let l = self.new_live(seq, idx, start, now, out);
+                            self.live = Some(l);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(mut l) = self.live.take() else {
+            return;
+        };
+        if Some(l.seq) != cur_seq {
+            // Warm (next slot): only the first request and its answer; no refills or starvation yet.
+            if !l.outstanding && now >= l.not_before {
+                match l.anchor_flow {
+                    None => self.send_window(&mut l, now, (0, 0, None), out),
+                    Some(a) if !l.got_window => {
+                        // first real window, so the feed has segments when the slot starts
+                        let to = a.saturating_add(self.cfg.window_ahead_ns);
+                        l.covered_to = l.covered_to.max(a);
+                        self.send_window(&mut l, now, (a, to, None), out);
+                    }
+                    _ => {}
+                }
+            }
+            self.live = Some(l);
+            return;
+        }
+        self.eval_live(&mut l, now, out);
+        if let Some(playhead) = l.playhead(now) {
+            let refill = self.cfg.window_refill_ns;
+            if !l.outstanding
+                && !l.ended
+                && now >= l.not_before
+                && l.covered_to.saturating_sub(playhead) < refill
+            {
+                let to = playhead
+                    .saturating_add(self.cfg.window_ahead_ns)
+                    .max(l.covered_to.saturating_add(1));
+                let req = (l.covered_to, to, Some(l.covered_to));
+                self.send_window(&mut l, now, req, out);
+            }
+        } else if !l.outstanding && now >= l.not_before {
+            // live_edge, head still unknown: probe again.
+            self.send_window(&mut l, now, (0, 0, None), out);
+        }
+        self.live = Some(l);
+    }
+
+    fn send_window(
+        &self,
+        l: &mut LiveState,
+        now: i64,
+        (from, to, after): (i64, i64, Option<i64>),
+        out: &mut Vec<Decision>,
+    ) {
+        let Some(slot) = self.live_slot(l.seq) else {
+            return;
+        };
+        l.outstanding = true;
+        l.not_before = now.saturating_add(LIVE_MIN_REQUEST_GAP_NS);
+        out.push(Decision::ResolveWindow {
+            window: WindowRequest {
+                item_id: slot.item_id.clone(),
+                from_ns: from,
+                to_ns: to,
+                after_ns: after,
+                wait_ms: if after.is_some() { LIVE_WAIT_MS } else { 0 },
+            },
+            slot,
+        });
+    }
+
+    fn on_window(&mut self, now: i64, seq: u64, outcome: WindowOutcome, out: &mut Vec<Decision>) {
+        let Some(mut l) = self.live.take() else {
+            return;
+        };
+        if l.seq != seq {
+            self.live = Some(l);
+            return;
+        }
+        l.outstanding = false;
+        if matches!(outcome, WindowOutcome::Ready(_)) {
+            l.responded = true;
+        }
+        match outcome {
+            WindowOutcome::Failed { .. } => {
+                l.not_before = now.saturating_add(LIVE_MIN_REQUEST_GAP_NS);
+            }
+            WindowOutcome::Ready(w) => {
+                if let Some(h) = w.head_ns {
+                    l.head = Some(l.head.map_or(h, |o| o.max(h)));
+                }
+                l.ended |= w.ended;
+                if l.anchor_flow.is_some() && !w.segments.is_empty() {
+                    l.got_window = true;
+                }
+                if l.anchor_flow.is_none() {
+                    if let Some(h) = l.head {
+                        // live_edge: start at head - live_delay.
+                        // The anchor is placed at the (planned) start of the slot when that is still
+                        // ahead, so a warm item is in place at its Start; head moves 1:1 until then.
+                        let at = l.anchor_tl.max(self.ceil_frame(now));
+                        let a = (h + (at - now) - self.cfg.live_delay_ns).max(0);
+                        l.anchor_flow = Some(a);
+                        l.anchor_tl = at;
+                        l.covered_to = a;
+                        self.announce_anchor(&mut l, out);
+                    }
+                } else {
+                    l.covered_to = l.covered_to.max(w.covered_to_ns);
+                }
+            }
+        }
+        if self.current.as_ref().is_some_and(|c| c.seq == seq) {
+            self.eval_live(&mut l, now, out);
+        }
+        self.live = Some(l);
+    }
+
+    /// Starvation bookkeeping: head behind the playhead means fill is running.
+    fn eval_live(&self, l: &mut LiveState, now: i64, out: &mut Vec<Decision>) {
+        let Some(c) = self.current.as_ref() else {
+            return;
+        };
+        let slot = self.cur_slot(c);
+        let Some(playhead) = l.playhead(now) else {
+            // No anchor yet (live_edge head unknown): the slot is on air but has nothing to play.
+            if l.starved.is_none() && now > l.anchor_tl {
+                l.starved = Some((now, 0));
+                out.push(Decision::LiveStarved {
+                    slot,
+                    at_ns: now,
+                    behind_ns: 0,
+                });
+            }
+            return;
+        };
+        if l.ended {
+            // Closed flow: fill until the budget ends; not a starvation.
+            l.starved = None;
+            return;
+        }
+        let starved_now = match l.head {
+            Some(h) => h < playhead,
+            None => l.responded, // empty live flow; before the first answer the head is just unknown
+        };
+        // Starved longer than live_resync while segments keep arriving (head advanced) but the
+        // playhead never catches up: resync instead of filling forever.
+        let advanced = match (l.head, l.starved_head) {
+            (Some(h), Some(h0)) => h > h0,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let stuck = l
+            .starved
+            .is_some_and(|(t0, _)| now - t0 > self.cfg.live_resync_ns && advanced);
+        match (starved_now && !stuck, l.starved) {
+            (true, None) => {
+                l.starved = Some((now, playhead));
+                l.starved_head = l.head;
+                out.push(Decision::LiveStarved {
+                    slot,
+                    at_ns: now,
+                    behind_ns: l.head.map_or(0, |h| playhead - h),
+                });
+            }
+            (false, Some((t0, p0))) => {
+                l.starved = None;
+                l.starved_head = None;
+                if now - t0 > self.cfg.live_resync_ns {
+                    let head = l.head.unwrap_or(playhead);
+                    let new_anchor = (head - self.cfg.live_delay_ns).max(0);
+                    let at = self.ceil_frame(now);
+                    l.anchor_flow = Some(new_anchor);
+                    l.anchor_tl = at;
+                    l.covered_to = new_anchor;
+                    out.push(Decision::LiveResynced {
+                        slot: slot.clone(),
+                        at_ns: at,
+                        skipped_ns: (new_anchor - p0).max(0),
+                        flow_ns: new_anchor,
+                    });
+                    out.push(Decision::LiveAnchor {
+                        slot,
+                        at_ns: at,
+                        flow_ns: new_anchor,
+                    });
+                } else {
+                    out.push(Decision::LiveResumed { slot, at_ns: now });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Next time the live item needs attention: refill due, retry, or the playhead reaching the head.
+    fn next_live_wake_ns(&self) -> Option<i64> {
+        let l = self.live.as_ref()?;
+        let mut w: Option<i64> = None;
+        let mut upd = |t: i64| w = Some(w.map_or(t, |o: i64| o.min(t)));
+        let active = self.current.as_ref().is_some_and(|c| c.seq == l.seq);
+        if !active {
+            // Warm slot: only the head probe (retry) is pending; a first item waits at most
+            // live_resync for its anchor.
+            let mut t: Option<i64> = None;
+            if !l.outstanding && (l.anchor_flow.is_none() || !l.got_window) {
+                t = Some(l.not_before.max(self.last_now));
+            }
+            if self.phase == Phase::WaitingFirst && (l.anchor_flow.is_none() || !l.got_window) {
+                let d = l
+                    .anchor_tl
+                    .saturating_add(self.cfg.live_resync_ns)
+                    .saturating_add(1);
+                if d > self.last_now {
+                    t = Some(t.map_or(d, |x| x.min(d)));
+                }
+            }
+            return t;
+        }
+        if !l.outstanding && !l.ended {
+            if l.anchor_flow.is_none() {
+                upd(l.not_before.max(self.last_now));
+            }
+            if let Some(a) = l.anchor_flow {
+                // timeline time when covered_to - playhead drops below the refill margin
+                let due = l
+                    .anchor_tl
+                    .saturating_add(l.covered_to - self.cfg.window_refill_ns - a);
+                upd(due.saturating_add(1).max(l.not_before));
+            }
+        }
+        if let Some((t0, _)) = l.starved {
+            let t = t0.saturating_add(self.cfg.live_resync_ns).saturating_add(1);
+            if t > self.last_now {
+                upd(t);
+            }
+        }
+        if let (Some(a), Some(h)) = (l.anchor_flow, l.head) {
+            if l.starved.is_none() && !l.ended {
+                upd(l.anchor_tl.saturating_add(h - a).saturating_add(1));
+            }
+        }
+        w.map(|t| t.max(self.last_now.max(0)))
+    }
+
+    // ---- SCTE-35 cues (M3c) ------------------------------------------------------------
+
+    fn cue_timing(&self) -> Option<crate::scte35::CueTiming> {
+        let c = self.cfg.scte35?;
+        Some(crate::scte35::CueTiming {
+            frame_rate: self.cfg.frame_rate,
+            preroll_ns: c.preroll_ns,
+            ..Default::default()
+        })
+    }
+
+    /// Cue positions of the planned item slots, as `(seq, slot start, slot end, item index)`.
+    fn planned_item_slots(&self) -> Vec<(u64, i64, i64, usize)> {
+        self.timeline(self.playlist.items.len() + 4)
+            .into_iter()
+            .filter(|p| p.kind == PlannedKind::Item && p.end_ns != OPEN_END)
+            .map(|p| (p.slot.seq, p.start_ns, p.end_ns, p.slot.index))
+            .collect()
+    }
+
+    /// Earliest time a not-yet-announced cue becomes due to be sent (`at - preroll`).
+    fn next_cue_due_ns(&self) -> Option<i64> {
+        let timing = self.cue_timing()?;
+        let mut best: Option<i64> = None;
+        for (seq, start, end, idx) in self.planned_item_slots() {
+            let item = &self.playlist.items[idx];
+            for abs in crate::scte35::absolute_cues(item, start, end) {
+                if self.cues.contains_key(&(seq, abs.cue_index)) {
+                    continue;
+                }
+                let d = crate::scte35::cue_decision(&abs, &timing);
+                if d.at_ns > self.last_now {
+                    best = Some(best.map_or(d.send_by_ns, |b| b.min(d.send_by_ns)));
+                }
+            }
+        }
+        best.map(|t| t.max(self.last_now))
+    }
+
+    /// Reconcile announced cues with the current plan: announce cues that became due, cancel and
+    /// re-announce cues whose splice point moved, cancel cues whose item is gone (take/cut), and
+    /// force an IDR at each splice point and at the start of every item that carries cues.
+    /// At most one section per frame: later cues of the same frame are sent one frame later.
+    fn pump_cues(&mut self, now: i64, out: &mut Vec<Decision>) {
+        let Some(timing) = self.cue_timing() else {
+            return;
+        };
+        if self.phase != Phase::Running {
+            return;
+        }
+        let frame = frame_start_ns(1, self.cfg.frame_rate).max(1);
+        // Desired cues: those within the pre-roll window of the planned slots.
+        let mut desired: BTreeMap<(u64, usize), crate::scte35::AbsoluteCue> = BTreeMap::new();
+        let mut starts: Vec<(u64, i64)> = Vec::new();
+        for (seq, start, end, idx) in self.planned_item_slots() {
+            let item = &self.playlist.items[idx];
+            if item.scte35.is_empty() {
+                continue;
+            }
+            // Item-start IDR for items with cues, requested one pre-roll ahead.
+            if start > now && start - now <= timing.preroll_ns && !self.idr_started.contains(&seq) {
+                starts.push((seq, start));
+            }
+            for abs in crate::scte35::absolute_cues(item, start, end) {
+                desired.insert((seq, abs.cue_index), abs);
+            }
+        }
+        for (seq, start) in starts {
+            self.idr_started.push(seq);
+            out.push(Decision::ForceIdr { at_ns: start });
+        }
+        // 1. cancel / re-announce what changed.
+        let keys: Vec<(u64, usize)> = self.cues.keys().copied().collect();
+        for key in keys {
+            let rec = self.cues[&key].clone();
+            if rec.decision.at_ns <= now {
+                self.cues.remove(&key); // splice point reached: nothing left to manage
+                continue;
+            }
+            let fresh = desired
+                .get(&key)
+                .map(|abs| crate::scte35::cue_decision(abs, &timing));
+            let same = fresh.as_ref().is_some_and(|f| {
+                f.at_ns == rec.decision.at_ns
+                    && f.item_id == rec.decision.item_id
+                    && f.event_id == rec.decision.event_id
+                    && f.kind == rec.decision.kind
+                    && f.duration_ns == rec.decision.duration_ns
+            });
+            if same {
+                continue;
+            }
+            self.cues.remove(&key);
+            if !rec.missed {
+                out.push(Decision::CueCancel {
+                    event_id: rec.decision.event_id,
+                    kind: rec.decision.kind,
+                    send_by_ns: now,
+                });
+            }
+        }
+        // 2. announce cues that are now due.
+        let mut used: Vec<i64> = self
+            .cues
+            .values()
+            .filter(|c| !c.missed && c.decision.send_by_ns >= now)
+            .map(|c| c.decision.send_by_ns)
+            .collect();
+        for (key, abs) in desired {
+            if self.cues.contains_key(&key) {
+                continue;
+            }
+            let d = crate::scte35::cue_decision(&abs, &timing);
+            if d.at_ns <= now || d.send_by_ns > now {
+                continue; // past, or not due yet
+            }
+            let lead = d.at_ns - now;
+            if lead <= timing.min_lead_ns {
+                out.push(Decision::CueMissed {
+                    event_id: d.event_id,
+                    item_id: d.item_id.clone(),
+                    at_ns: d.at_ns,
+                    lead_ns: lead,
+                });
+                self.cues.insert(
+                    key,
+                    CueRec {
+                        decision: d,
+                        missed: true,
+                    },
+                );
+                continue;
+            }
+            let mut d = d;
+            d.late = lead < timing.min_preroll_ns;
+            // One section per frame: take the first free frame at or after now.
+            let mut send = self.ceil_frame(now);
+            while used.contains(&send) {
+                send += frame;
+            }
+            used.push(send);
+            d.send_by_ns = send;
+            out.push(Decision::Cue(d.clone()));
+            out.push(Decision::ForceIdr { at_ns: d.at_ns });
+            self.cues.insert(
+                key,
+                CueRec {
+                    decision: d,
+                    missed: false,
+                },
+            );
+        }
+    }
+
     // ---- time helpers ----------------------------------------------------------------
 
     fn ceil_frame(&self, ns: i64) -> i64 {
@@ -1468,6 +2120,12 @@ impl Scheduler {
                 break;
             }
             let slot = self.cur_slot(&cur);
+            if self.live.as_ref().is_some_and(|l| l.seq == cur.seq) {
+                let l = self.live.take().expect("checked");
+                if l.outstanding {
+                    out.push(Decision::CancelResolve { seq: l.seq });
+                }
+            }
             out.push(match cur.kind {
                 CurKind::Item => Decision::ItemEnded {
                     slot,
@@ -1531,6 +2189,13 @@ impl Scheduler {
         self.warm = true;
         self.zero_run = 0;
         self.phase = Phase::Running;
+        if self.live.as_ref().is_none_or(|l| l.seq != seq) {
+            self.live = None;
+        }
+        self.live_start = None;
+        if kind == CurKind::Item && !gap && self.playlist.items[idx].tams.is_live() {
+            self.live_start = Some((seq, idx, start));
+        }
     }
 
     /// Begin the next slot at timeline time `at`, skipping/filling as needed.
@@ -1581,6 +2246,18 @@ impl Scheduler {
             }
             let skip_reason = match state {
                 SlotState::Ready(d) if d > 0 => {
+                    let waiting_anchor = !self.item_started
+                        && self.live.as_ref().is_some_and(|l| {
+                            l.seq == seq
+                                && l.gated
+                                && !l.got_window
+                                && at - l.anchor_tl <= self.cfg.live_resync_ns
+                        });
+                    if waiting_anchor {
+                        self.phase = Phase::WaitingFirst;
+                        self.current = None;
+                        return;
+                    }
                     let late = hard.filter(|&h| at > h);
                     let past = late.is_some_and(|h| {
                         at >= h.saturating_add(d)
@@ -1602,6 +2279,7 @@ impl Scheduler {
                         self.slot_item.remove(&seq);
                         self.set_current(seq, idx, at, at.saturating_add(d), CurKind::Item, false);
                         self.next_seq += 1;
+                        self.item_started = true;
                         out.push(Decision::ItemStarted {
                             slot,
                             at_ns: at,
@@ -1670,6 +2348,7 @@ impl Scheduler {
         self.slots.clear();
         self.slot_item.clear();
         self.pending_take = None;
+        self.live = None;
         out.push(Decision::PlaylistEnded { at_ns: at, reason });
     }
 }

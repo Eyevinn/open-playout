@@ -68,6 +68,8 @@ sar = [1, 1]
 # except the first GOP (stream may start mid-GOP) and the last (truncated).
 gop_seconds = 2.0
 gop_tolerance_frames = 0
+# true: a GOP SHORTER than gop_seconds is accepted (forced IDR at a SCTE-35 splice point / take); longer GOPs still fail.
+allow_short_gop = false
 # Video PTS/DTS cadence tolerance in ms (one 90 kHz tick = 0.011 ms; frame duration 40 ms).
 cadence_tolerance_ms = 2.0
 # Maximum IDR spacing regardless of gop_seconds (DVB/HLS/DASH segmenters need <= 2 s... 5 s hard cap).

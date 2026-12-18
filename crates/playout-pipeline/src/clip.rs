@@ -237,6 +237,8 @@ pub struct ClipDecoder {
     error: Arc<Mutex<Option<String>>>,
     stopped: AtomicBool,
     on_stop: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Live clips: the feed that anchors and refills the clip (M3b).
+    pub live: Option<crate::segment::LiveFeed>,
 }
 
 fn mk(factory: &str) -> Result<gst::Element, ClipError> {
@@ -352,6 +354,7 @@ impl ClipDecoder {
             error,
             stopped: AtomicBool::new(false),
             on_stop: None,
+            live: None,
         };
         let pipeline = this.pipeline.as_ref().unwrap();
 
@@ -418,6 +421,7 @@ impl ClipDecoder {
             error,
             stopped: AtomicBool::new(false),
             on_stop: Some(on_stop),
+            live: None,
         }
     }
 

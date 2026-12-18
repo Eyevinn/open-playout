@@ -21,6 +21,10 @@ pub struct ControlArgs {
     /// Optional bearer token for the control routes. Unset = no API authentication (warned at startup).
     #[arg(long, env = "CONTROL_API_TOKEN", hide_env_values = true)]
     pub control_api_token: Option<String>,
+    /// At exit, write `{"playlist": <final playlist incl. revision>, "events": [<GET /events entries>]}`
+    /// to this file (soak/QA analysis). The event ring buffer keeps the last 1000 events.
+    #[arg(long, env = "PLAYOUT_EVENT_LOG")]
+    pub event_log: Option<std::path::PathBuf>,
     /// Items starting within this horizon of now (plus on-air and pre-rolled) cannot be edited without a take.
     #[arg(long, env = "PLAYOUT_FROZEN_HORIZON_MS", default_value_t = 10_000)]
     pub frozen_horizon_ms: u64,
@@ -45,8 +49,8 @@ pub struct ControlArgs {
     /// Send each cue this long before its splice point (5000..=8000, below the frozen horizon).
     #[arg(long, env = "SCTE35_PREROLL_MS", default_value_t = 6_000)]
     pub scte35_preroll_ms: u64,
-    /// SCTE-35 heartbeat interval in ms (0 = none).
-    #[arg(long, env = "SCTE35_NULL_INTERVAL_MS", default_value_t = 0)]
+    /// SCTE-35 heartbeat (`splice_null`) interval in ms so the PID is never silent (0 = none).
+    #[arg(long, env = "SCTE35_NULL_INTERVAL_MS", default_value_t = 2_000)]
     pub scte35_null_interval_ms: u64,
 }
 
@@ -126,6 +130,23 @@ pub async fn serve<C: PlayoutControl>(args: &ControlArgs, control: Option<Arc<C>
         .context("HTTP control server")
 }
 
+/// Write the event log file requested with `--event-log` / `PLAYOUT_EVENT_LOG` (no-op if unset).
+/// Contains no secrets: events carry item ids, times and counters only.
+pub fn write_event_log<C: PlayoutControl>(args: &ControlArgs, control: &C) {
+    let Some(path) = &args.event_log else { return };
+    let doc = serde_json::json!({
+        "playlist": &*control.playlist(),
+        "events": control.events_since(0),
+    });
+    match serde_json::to_vec_pretty(&doc)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| std::fs::write(path, b).map_err(anyhow::Error::from))
+    {
+        Ok(()) => tracing::info!(path = %path.display(), "event log written"),
+        Err(e) => tracing::error!("writing event log {}: {e:#}", path.display()),
+    }
+}
+
 /// Placeholder control surface used until the pipeline is up: every call answers `Unavailable`
 /// (HTTP 503 `not_ready`).
 pub struct Detached;
@@ -200,6 +221,8 @@ mod tests {
         assert_eq!(c.horizon.duration_ns, 10_000_000_000);
         assert_eq!(c.scte35.unwrap().preroll_ns, 6_000_000_000);
         assert!(a.control_config().token.is_none());
+        assert!(a.event_log.is_none());
+        assert_eq!(a.scte35_null_interval_ms, 2_000);
     }
 
     #[test]

@@ -62,6 +62,12 @@ impl<T> BoundedQueue<T> {
         self.state.lock().unwrap().items.len()
     }
 
+    /// Drops everything queued (live re-anchor).
+    pub fn clear(&self) {
+        self.state.lock().unwrap().items.clear();
+        self.cv.notify_all();
+    }
+
     pub fn close(&self) {
         self.state.lock().unwrap().eos = true;
     }

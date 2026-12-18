@@ -220,6 +220,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let mut program = ProgramConfig::new(format, Output::Srt(srt.clone()));
             program.video_bitrate_kbps = video_bitrate;
             program.audio_bitrate_kbps = audio_bitrate;
+            if control.scte35_enabled {
+                program.scte35 = Some(playout_pipeline::Scte35Out {
+                    pid: control.scte35_pid,
+                    null_interval_ms: control.scte35_null_interval_ms,
+                });
+            }
             tracing::info!(
                 output = %srt, playlist = %pl.id, revision = pl.revision, items = pl.items.len(),
                 looping = pl.loop_playlist, "starting playlist playout"
@@ -237,12 +243,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             // HTTP control API. A bind failure must not stop the output.
             let http_args = control.clone();
             let ctl = Arc::new(controller);
+            let ctl_http = ctl.clone();
             tokio::spawn(async move {
-                if let Err(e) = control::serve(&http_args, Some(ctl)).await {
+                if let Err(e) = control::serve(&http_args, Some(ctl_http)).await {
                     tracing::error!("{e:#}; continuing without the HTTP control API");
                 }
             });
             let code = drive(playout).await;
+            control::write_event_log(&control, &*ctl);
             driver.stop();
             code
         }

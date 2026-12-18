@@ -776,3 +776,18 @@ async fn errors_and_logs_never_contain_presigned_query_or_token() {
         "{msg}"
     );
 }
+
+#[tokio::test]
+async fn head_probe_returns_head_without_segments() {
+    let s = MockServer::start().await;
+    mount_flow(&s, video_flow(Some("[0:0_"))).await;
+    mount_head(&s, vec![seg("n", 100, 104)]).await;
+    let c = builder(&s).build().unwrap();
+    let w = c
+        .resolve_window(&tams_ref(&s.uri(), "_"), &window(0, 0))
+        .await
+        .unwrap();
+    assert!(w.segments.is_empty());
+    assert_eq!(w.head_ns, Some(104 * SEC));
+    assert!(!w.ended);
+}

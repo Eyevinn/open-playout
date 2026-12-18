@@ -10,6 +10,8 @@
 //! * Time is the flow timeline (TAI ns). Gateway 0.3.0 stores no `ts_offset` /
 //!   `object_timerange`, so segments carry `ts_offset_ns == 0` and PTS equals the flow
 //!   timeline; nothing here applies an offset.
+//! * A request with `from_ns == to_ns == 0` and no `after_ns` is a head probe (live_edge items):
+//!   no segments, `head_ns` only.
 //! * `resolve_window` lists `[from_ns, to_ns)` with paging. Without `after_ns` it returns
 //!   every segment overlapping the window. With `after_ns` (end of the newest segment the
 //!   caller already has) it long-polls (`newer_than=<after_ns>&wait_ms`) and returns only
@@ -87,6 +89,19 @@ impl TamsClient {
     ) -> Result<ResolvedWindow, TamsError> {
         let what = format!("item {}", req.item_id);
         self.check_store(r, &what)?;
+        if req.from_ns == 0 && req.to_ns == 0 && req.after_ns.is_none() {
+            // Head probe (live_edge items): no segments, just the flow's head.
+            let flow = self.get_flow(r.flow_id).await?;
+            let format = self.flow_format(&flow).await?;
+            let head_ns = self.head_ns(r.flow_id).await?;
+            return Ok(ResolvedWindow {
+                format,
+                segments: Vec::new(),
+                covered_to_ns: 0,
+                head_ns,
+                ended: flow.timerange.is_some_and(|t| t.end().is_some()),
+            });
+        }
         if req.to_ns <= req.from_ns {
             return Err(TamsError::Invalid(format!(
                 "{what}: empty window [{}_{})",

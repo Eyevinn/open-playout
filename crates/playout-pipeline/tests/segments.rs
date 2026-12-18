@@ -1609,3 +1609,236 @@ fn edits_before_and_inside_the_horizon() {
         .iter()
         .any(|d| matches!(d, Decision::ItemStarted { slot, .. } if slot.item_id == "b2")));
 }
+
+// ---- M3b: live items ------------------------------------------------------------------
+
+/// A growing flow: segment k (2 s each) appears once `head` has passed its end. `head` follows the
+/// wall clock from the first request (plus `lead_ns` already available), except while `frozen` is
+/// set. A window request returns the segments that overlap it and exist.
+struct LiveResolver {
+    segs: Vec<MediaSegment>,
+    t0: Mutex<Option<Instant>>,
+    lead_ns: i64,
+    /// The head stops here while set (starvation).
+    stall_at: Mutex<Option<i64>>,
+    calls: Mutex<Vec<playout_core::WindowRequest>>,
+}
+
+impl LiveResolver {
+    fn head(&self, flow_base: i64) -> i64 {
+        let mut t0 = self.t0.lock().unwrap();
+        let t0 = *t0.get_or_insert_with(Instant::now);
+        let h = flow_base + self.lead_ns + t0.elapsed().as_nanos() as i64;
+        match *self.stall_at.lock().unwrap() {
+            Some(s) => h.min(s),
+            None => h,
+        }
+    }
+}
+
+impl ClipResolver for LiveResolver {
+    async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
+        Err(ResolveError::NotFound(item.id.clone()))
+    }
+
+    async fn resolve_window(
+        &self,
+        _item: &PlaylistItem,
+        req: &playout_core::WindowRequest,
+    ) -> Result<playout_core::ResolvedWindow, ResolveError> {
+        self.calls.lock().unwrap().push(req.clone());
+        if req.after_ns.is_some() && req.wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(req.wait_ms.min(300))).await;
+        }
+        let head = self.head(FLOW_BASE);
+        let segments: Vec<MediaSegment> = self
+            .segs
+            .iter()
+            .filter(|s| {
+                s.end_ns <= head
+                    && s.end_ns > req.from_ns
+                    && s.start_ns < req.to_ns.max(req.from_ns + 1)
+            })
+            .cloned()
+            .collect();
+        Ok(playout_core::ResolvedWindow {
+            format: format_720p(),
+            segments,
+            covered_to_ns: req.to_ns.min(head),
+            head_ns: Some(head),
+            ended: false,
+        })
+    }
+}
+
+/// An open-ended live item plays segments at their flow time: look sequence snow, white, snow, white
+/// every 2 s from the item start, the program never carries fill, and a bounded item follows exactly.
+#[test]
+fn live_item_plays_the_flow_at_its_anchor() {
+    let _g = serial();
+    let w = world();
+    let snow = &pool()[0];
+    let white = white_seg();
+    let segs = publish(
+        &w.server,
+        "live",
+        &[snow, white, snow, white, snow, white],
+        FLOW_BASE,
+    );
+    let resolver = Arc::new(LiveResolver {
+        segs,
+        t0: Mutex::new(None),
+        lead_ns: 4 * SEC,
+        stall_at: Mutex::new(None),
+        calls: Mutex::new(vec![]),
+    });
+    let pl = Playlist::from_json(&format!(
+        r#"{{"id":"pl","loop":false,"items":[{{"id":"live","duration_ms":10000,"tams":{{"store":"http://unused","flow_id":"11111111-1111-4111-8111-111111111111","timerange":"[{}:0_"}}}}]}}"#,
+        FLOW_BASE / SEC
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let playout = Playout::start_commanded(engine_cfg(&out)).unwrap();
+    let (driver, ctl) = SchedulerDriver::start_with(
+        &playout,
+        SchedulerConfig::default(),
+        pl,
+        resolver.clone(),
+        w.rt.handle().clone(),
+        DriverConfig {
+            segment: fast_http(),
+            ..DriverConfig::default()
+        },
+    )
+    .unwrap();
+    wait_for(40, "finished", || playout.is_finished());
+    let t0 = item_started_ns(&ctl, "live").expect("live item started");
+    let ev = ctl.events_since(0);
+    drop(driver);
+    let looks = looks(&out);
+    let ch = changes(&looks);
+    // 10 s = 250 frames; segment boundaries at frames 50, 100, 150, 200 (white, snow, white, snow).
+    let n = looks.len() as i64;
+    assert!((n - 250).abs() <= 2, "{n} frames");
+    let expect = [
+        (50usize, Look::White),
+        (100, Look::Snow),
+        (150, Look::White),
+        (200, Look::Snow),
+    ];
+    // Skip an initial black lead-in (the clip may start cold) by anchoring on the first non-black frame.
+    let first = looks.iter().position(|l| l.1 != Look::Black).unwrap_or(0);
+    assert!(first <= 3, "cold start took {first} frames");
+    let rel: Vec<(i64, Look)> = ch
+        .iter()
+        .map(|(i, l)| (*i as i64 - first as i64, *l))
+        .collect();
+    assert_eq!(rel.len(), expect.len(), "{rel:?}");
+    for ((i, l), (ei, el)) in rel.iter().zip(expect) {
+        assert_eq!(*l, el);
+        assert!(
+            (*i - ei as i64).abs() <= 1,
+            "change at {i}, expected {ei}: {rel:?}"
+        );
+    }
+    assert!(
+        ev.iter().any(|e| e.kind == "resolve_window"),
+        "{:?}",
+        ev.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let _ = t0;
+}
+
+/// The live flow stops delivering for a few seconds: the program fills with black meanwhile and, when
+/// segments return, plays the flow at the position of the playhead (frames behind it are dropped), so
+/// every frame after the gap shows what the flow had at that time and the grid stays continuous.
+#[test]
+fn live_starvation_fills_then_resumes_at_the_playhead() {
+    let _g = serial();
+    let w = world();
+    let snow = &pool()[0];
+    let white = white_seg();
+    let segs = publish(
+        &w.server,
+        "live",
+        &[snow, white, snow, white, snow, white],
+        FLOW_BASE,
+    );
+    let resolver = Arc::new(LiveResolver {
+        segs,
+        t0: Mutex::new(None),
+        lead_ns: 4 * SEC,
+        stall_at: Mutex::new(Some(FLOW_BASE + 4 * SEC)),
+        calls: Mutex::new(vec![]),
+    });
+    let pl = Playlist::from_json(&format!(
+        r#"{{"id":"pl","loop":false,"items":[{{"id":"live","duration_ms":12000,"tams":{{"store":"http://unused","flow_id":"11111111-1111-4111-8111-111111111111","timerange":"[{}:0_"}}}}]}}"#,
+        FLOW_BASE / SEC
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let playout = Playout::start_commanded(engine_cfg(&out)).unwrap();
+    let (driver, ctl) = SchedulerDriver::start_with(
+        &playout,
+        SchedulerConfig::default(),
+        pl,
+        resolver.clone(),
+        w.rt.handle().clone(),
+        DriverConfig {
+            segment: fast_http(),
+            ..DriverConfig::default()
+        },
+    )
+    .unwrap();
+    wait_for(20, "live item started", || {
+        item_started_ns(&ctl, "live").is_some()
+    });
+    let t0 = item_started_ns(&ctl, "live").unwrap();
+    wait_for(30, "6 s in", || ctl.view().now_ns >= t0 + 6 * SEC);
+    *resolver.stall_at.lock().unwrap() = None;
+    wait_for(40, "finished", || playout.is_finished());
+    let kinds: Vec<String> = ctl.events_since(0).iter().map(|e| e.kind.clone()).collect();
+    drop(driver);
+    assert!(kinds.iter().any(|k| k == "live_starved"), "{kinds:?}");
+    assert!(
+        kinds
+            .iter()
+            .any(|k| k == "live_resumed" || k == "live_resynced"),
+        "{kinds:?}"
+    );
+    let looks = looks(&out);
+    for w2 in looks.windows(2) {
+        assert_eq!(w2[1].0 - w2[0].0, FRAME, "PTS gap at {}", w2[0].0);
+    }
+    let first = looks.iter().position(|l| l.1 != Look::Black).unwrap_or(0) as i64;
+    let blacks = looks.iter().filter(|l| l.1 == Look::Black).count() as i64 - first;
+    assert!(
+        blacks >= 25,
+        "expected a fill gap, got {blacks} black frames"
+    );
+    // Position-true after the gap: the segment pattern is snow, white, ... every 50 frames.
+    let last_black = looks.iter().rposition(|l| l.1 == Look::Black).unwrap() as i64;
+    let mut checked = 0;
+    for (i, l) in looks.iter().enumerate() {
+        let rel = i as i64 - first;
+        if (i as i64) <= last_black + 2 || rel >= 290 {
+            continue;
+        }
+        if (rel % 50) <= 2 || (rel % 50) >= 48 {
+            continue; // boundary tolerance
+        }
+        let want = if (rel / 50) % 2 == 0 {
+            Look::Snow
+        } else {
+            Look::White
+        };
+        assert_eq!(
+            l.1, want,
+            "frame {rel} after the gap shows the wrong flow position"
+        );
+        checked += 1;
+    }
+    assert!(checked > 40, "checked {checked}");
+}

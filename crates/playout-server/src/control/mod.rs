@@ -16,7 +16,7 @@ mod pipeline;
 mod state;
 
 #[allow(unused_imports)]
-pub use config::{serve, ControlArgs, Detached};
+pub use config::{serve, write_event_log, ControlArgs, Detached};
 #[allow(unused_imports)]
 pub use error::{ApiError, ERROR_CODES};
 #[allow(unused_imports)]

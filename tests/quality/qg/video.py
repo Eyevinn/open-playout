@@ -270,7 +270,7 @@ def check(ts, cfg, rep, path):
     want_gop = round(c.gop_seconds * c.fps_num / c.fps_den)
     if len(idr_idx) >= 2:
         gaps = [b - a for a, b in zip(idr_idx, idr_idx[1:])]
-        bad = [(idr_idx[k], g) for k, g in enumerate(gaps) if abs(g - want_gop) > c.gop_tolerance_frames]
+        bad = [(idr_idx[k], g) for k, g in enumerate(gaps) if (g - want_gop > c.gop_tolerance_frames) or (not c.allow_short_gop and want_gop - g > c.gop_tolerance_frames)]
         rep.check("video.gop", S, f"IDR every {want_gop} frames ({c.gop_seconds:g} s) +-{c.gop_tolerance_frames}", not bad,
                   (f"{len(bad)} irregular GOP(s), first at frame {bad[0][0]} length {bad[0][1]}" if bad else f"{len(idr_idx)} IDRs, GOP length {min(gaps)}..{max(gaps)} frames"),
                   measured={"min": min(gaps), "max": max(gaps)}, threshold=want_gop, standard="Open Playout config gop_seconds; HLS/DASH segmenting (<=2 s GOP)")

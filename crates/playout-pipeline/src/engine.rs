@@ -22,6 +22,7 @@ use crate::program::{ProgramConfig, ProgramPipeline};
 use crate::status::{CurrentItem, EventKind, PlayState, PlayoutStatus, StatusHandle};
 use anyhow::Result;
 use gstreamer as gst;
+use playout_core::scte35::{CueDecision, SpliceKind};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,9 @@ use std::time::{Duration, Instant};
 /// 2 s GOP grid (quality gate `video.gop`, tolerance 0) and `qp_min` already keeps that frame small.
 /// SCTE-35 splice points (M3c) force an IDR explicitly through `ProgramPipeline::request_idr`.
 const FORCE_IDR_AT_ITEM_START: bool = false;
+
+/// Minimum video frames between two injected SCTE-35 sections.
+const SCTE_MIN_FRAME_SPACING: u64 = 2;
 
 const FILL_MARGIN: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 
@@ -90,6 +94,19 @@ pub enum EngineCmd {
     Cancel { seq: u64 },
     /// No more items: finish (EOS) once nothing is on air or scheduled.
     Finish,
+    /// Inject the SCTE-35 section of `cue` once the frame cursor reaches `cue.send_by_ns` (never
+    /// earlier; at most one section per two frames). `splice_time` = output PTS of the frame at
+    /// `cue.at_ns`.
+    Cue { cue: CueDecision },
+    /// Inject the cancel section for a cue sent earlier, once the cursor reaches `send_by_ns`.
+    CueCancel {
+        event_id: u32,
+        kind: SpliceKind,
+        send_by_ns: i64,
+    },
+    /// Force an IDR on the frame at `at_ns` (splice point, item start with cues). Must arrive before
+    /// that frame is pushed to the encoder; a late request costs frames.
+    ForceIdr { at_ns: i64 },
 }
 
 /// Feedback of the scheduler-driven engine.
@@ -103,6 +120,24 @@ pub enum EngineEvent {
     },
     /// Slot `seq` is on air; its first frame has timeline time `at_ns`.
     OnAir { seq: u64, at_ns: i64 },
+    /// A SCTE-35 section went to the muxer. `cancel` = cancel section. `late`: the cue was derived
+    /// with less than the minimum pre-roll left.
+    CueSent {
+        event_id: u32,
+        item_id: Option<String>,
+        at_ns: i64,
+        cancel: bool,
+        late: bool,
+        /// `pts_time` written to the section (90 kHz), 0 for cancels.
+        splice_pts_90k: u64,
+    },
+    /// A cue could not be sent (splice point already passed or SCTE-35 not configured).
+    CueDropped {
+        event_id: u32,
+        item_id: Option<String>,
+        at_ns: i64,
+        reason: String,
+    },
 }
 
 /// Receives [`EngineEvent`]s on the engine thread; must not block.
@@ -286,6 +321,8 @@ impl Playout {
                 cur_seq: None,
                 tail: None,
                 finish: false,
+                scte: Vec::new(),
+                last_scte_frame: 0,
             });
         }
         let mut engine = Engine::new(cfg, program.clone(), status.clone(), source, stop.clone());
@@ -371,6 +408,10 @@ struct Active {
     frames_out: u64,
     ready: bool,
     began: Instant,
+    /// Live clips: anchor generation seen, frames / samples consumed (shown or dropped) since it.
+    live_gen: u64,
+    live_v_out: i64,
+    live_a_out: i64,
 }
 
 enum Slot {
@@ -457,6 +498,28 @@ struct CmdMode {
     cur_seq: Option<u64>,
     tail: Option<Tail>,
     finish: bool,
+    /// SCTE-35 sections waiting for their send time, ordered by `send_by_ns`.
+    scte: Vec<ScteJob>,
+    /// Frame index of the last injected section (spacing).
+    last_scte_frame: u64,
+}
+
+enum ScteJob {
+    Cue(CueDecision),
+    Cancel {
+        event_id: u32,
+        kind: SpliceKind,
+        send_by_ns: i64,
+    },
+}
+
+impl ScteJob {
+    fn send_by_ns(&self) -> i64 {
+        match self {
+            ScteJob::Cue(c) => c.send_by_ns,
+            ScteJob::Cancel { send_by_ns, .. } => *send_by_ns,
+        }
+    }
 }
 
 impl Engine {
@@ -726,8 +789,107 @@ impl Engine {
                         .retain(|o| !(o.kind == OpKind::Start && o.seq == seq));
                 }
                 EngineCmd::Finish => self.cm.as_mut().unwrap().finish = true,
+                EngineCmd::Cue { cue } => self.add_scte(ScteJob::Cue(cue)),
+                EngineCmd::CueCancel {
+                    event_id,
+                    kind,
+                    send_by_ns,
+                } => self.add_scte(ScteJob::Cancel {
+                    event_id,
+                    kind,
+                    send_by_ns,
+                }),
+                EngineCmd::ForceIdr { at_ns } => {
+                    let pts = (at_ns - self.offset()).max(0) as u64;
+                    let next = self.fmt.video_pts(self.v_n).nseconds();
+                    if self.started && pts + 1 < next {
+                        tracing::warn!(at_ns, "IDR requested for a frame that was already encoded");
+                    }
+                    self.program
+                        .request_idr(Some(gst::ClockTime::from_nseconds(pts)));
+                }
             }
         }
+    }
+
+    fn add_scte(&mut self, job: ScteJob) {
+        let cm = self.cm.as_mut().unwrap();
+        let at = job.send_by_ns();
+        let i = cm.scte.partition_point(|j| j.send_by_ns() <= at);
+        cm.scte.insert(i, job);
+    }
+
+    /// Called after each video frame is pushed: injects the next due SCTE-35 section (at most one per
+    /// two frames, the muxer keeps one pending section per aggregate cycle).
+    fn pump_scte(&mut self) {
+        let cursor = self.cursor_timeline_ns();
+        let frame = self.v_n;
+        let Some(cm) = self.cm.as_mut() else {
+            return;
+        };
+        if cm.scte.first().is_none_or(|j| j.send_by_ns() > cursor)
+            || frame < cm.last_scte_frame + SCTE_MIN_FRAME_SPACING
+        {
+            return;
+        }
+        let job = cm.scte.remove(0);
+        cm.last_scte_frame = frame;
+        let offset = self.offset();
+        let ev = match job {
+            ScteJob::Cue(c) => {
+                let pts = c.at_ns - offset;
+                // The splice frame must still be ahead of the encoder (it is the PTS of an IDR).
+                if pts < self.fmt.video_pts(frame).nseconds() as i64 {
+                    EngineEvent::CueDropped {
+                        event_id: c.event_id,
+                        item_id: Some(c.item_id),
+                        at_ns: c.at_ns,
+                        reason: "splice point already passed".into(),
+                    }
+                } else {
+                    let pts90 = (pts as u128 * 90_000 / 1_000_000_000) as u64 & ((1 << 33) - 1);
+                    let bytes = playout_core::scte35::encode_section(&c, pts90, 0);
+                    if self.program.inject_scte35(&bytes) {
+                        EngineEvent::CueSent {
+                            event_id: c.event_id,
+                            item_id: Some(c.item_id),
+                            at_ns: c.at_ns,
+                            cancel: false,
+                            late: c.late,
+                            splice_pts_90k: pts90,
+                        }
+                    } else {
+                        EngineEvent::CueDropped {
+                            event_id: c.event_id,
+                            item_id: Some(c.item_id),
+                            at_ns: c.at_ns,
+                            reason: "SCTE-35 output not configured or section rejected".into(),
+                        }
+                    }
+                }
+            }
+            ScteJob::Cancel { event_id, kind, .. } => {
+                let bytes = playout_core::scte35::encode_cancel_for(kind, event_id);
+                if self.program.inject_scte35(&bytes) {
+                    EngineEvent::CueSent {
+                        event_id,
+                        item_id: None,
+                        at_ns: cursor,
+                        cancel: true,
+                        late: false,
+                        splice_pts_90k: 0,
+                    }
+                } else {
+                    EngineEvent::CueDropped {
+                        event_id,
+                        item_id: None,
+                        at_ns: cursor,
+                        reason: "SCTE-35 output not configured or section rejected".into(),
+                    }
+                }
+            }
+        };
+        self.emit_event(ev);
     }
 
     fn add_op(&mut self, op: Op) {
@@ -1021,6 +1183,9 @@ impl Engine {
             frames_out: 0,
             ready: false,
             began: Instant::now(),
+            live_gen: 0,
+            live_v_out: 0,
+            live_a_out: 0,
         }));
         self.status.update(|s| {
             s.clips_started += 1;
@@ -1174,7 +1339,9 @@ impl Engine {
                 let ok = |q: &Option<Arc<crate::queue::BoundedQueue<gst::Buffer>>>, min: usize| {
                     q.as_ref().is_none_or(|q| q.len() >= min || q.is_closed())
                 };
-                if ok(&c.dec.video, min_video) && ok(&c.dec.audio, min_audio) {
+                if c.dec.live.is_some()
+                    || (ok(&c.dec.video, min_video) && ok(&c.dec.audio, min_audio))
+                {
                     c.ready = true;
                 } else if c.began.elapsed() > self.cfg.clip_start_timeout {
                     timed_out = Some(c.meta.clone());
@@ -1184,6 +1351,34 @@ impl Engine {
         if let Some(meta) = timed_out {
             self.fail_clip(&meta, "no data within start timeout".into(), None, false);
         }
+    }
+
+    /// Live clips: drops queued frames that are behind the playhead (the feed was starved, the
+    /// frames arrived late) so the clip stays at its anchor position. Returns false when the clip has no
+    /// anchor yet.
+    fn live_sync_video(
+        c: &mut Active,
+        q: &Arc<crate::queue::BoundedQueue<gst::Buffer>>,
+        tl_now: i64,
+        fd: i64,
+    ) -> bool {
+        let Some((gen, at_ns, _)) = c.dec.live.as_ref().and_then(|l| l.anchor()) else {
+            return false;
+        };
+        if c.live_gen != gen {
+            c.live_gen = gen;
+            c.live_v_out = 0;
+            c.live_a_out = 0;
+            c.a_buf.clear();
+        }
+        let expected = (tl_now - at_ns + fd / 2).div_euclid(fd.max(1));
+        while c.live_v_out < expected {
+            if q.pop().is_none() {
+                break;
+            }
+            c.live_v_out += 1;
+        }
+        true
     }
 
     fn emit_video(&mut self, now: gst::ClockTime) -> bool {
@@ -1200,6 +1395,8 @@ impl Engine {
         if self.is_finished_playing() {
             return false;
         }
+        let live_tl_now = self.cursor_timeline_ns();
+        let live_fd = self.fmt.frame_duration().nseconds() as i64;
         let action = match &mut self.cur {
             Slot::Clip(c) if c.ready => match c.v {
                 St::Done(_) => A::Wait,
@@ -1211,14 +1408,20 @@ impl Engine {
                     _ => A::Black,
                 },
                 St::Live => {
-                    let q = c.dec.video.as_ref().unwrap();
+                    let q = c.dec.video.clone().unwrap();
                     if matches!(c.a, St::Done(end) if cursor >= end) {
                         // Audio ended first: truncate video here.
                         q.abort();
                         c.v = St::Done(cursor);
                         A::Wait
+                    } else if c.dec.live.is_some()
+                        && !Self::live_sync_video(c, &q, live_tl_now, live_fd)
+                    {
+                        // Live clip without an anchor yet, or only frames behind the playhead.
+                        A::Fill { underflow: false }
                     } else if let Some(b) = q.pop() {
                         c.frames_out += 1;
+                        c.live_v_out += 1;
                         self.v_underflow = false;
                         A::Data(b)
                     } else if q.is_drained() {
@@ -1274,6 +1477,9 @@ impl Engine {
             tracing::warn!(pts = %pts, error = ?e, "video buffer rejected by the program pipeline");
         }
         self.v_n += 1;
+        if self.cm.is_some() {
+            self.pump_scte();
+        }
         true
     }
 
@@ -1300,6 +1506,13 @@ impl Engine {
                 }
             }
         }
+        let live_a_tl = self.fmt.audio_pts(self.a_samples).nseconds() as i64
+            + self
+                .cm
+                .as_ref()
+                .map_or(0, |c| c.offset_ns.load(Ordering::Acquire));
+        let live_rate = self.fmt.sample_rate as i128;
+        let live_bps = self.fmt.channels as usize * crate::format::AUDIO_BYTES_PER_SAMPLE;
         let src: Option<&mut Active> = if use_tail {
             self.cm
                 .as_mut()
@@ -1330,10 +1543,32 @@ impl Engine {
                         c.a = St::Done(cursor);
                         A::Wait
                     } else {
-                        while c.a_buf.len() < chunk {
+                        let live_expected = c.dec.live.as_ref().and_then(|l| {
+                            l.anchor().map(|(gen, at_ns, _)| {
+                                if c.live_gen != gen {
+                                    c.live_gen = gen;
+                                    c.live_v_out = 0;
+                                    c.live_a_out = 0;
+                                    c.a_buf.clear();
+                                }
+                                ((live_a_tl - at_ns).max(0) as i128 * live_rate / 1_000_000_000)
+                                    as i64
+                            })
+                        });
+                        let live_unanchored = c.dec.live.is_some() && live_expected.is_none();
+                        while !live_unanchored && c.a_buf.len() < chunk {
                             let Some(b) = q.pop() else { break };
                             let mapped = b.map_readable();
                             if let Ok(m) = &mapped {
+                                let n = (m.as_slice().len() / live_bps) as i64;
+                                if let Some(exp) = live_expected {
+                                    // Whole buffer behind the playhead: drop it.
+                                    if c.a_buf.is_empty() && c.live_a_out + n <= exp {
+                                        c.live_a_out += n;
+                                        continue;
+                                    }
+                                    c.live_a_out += n;
+                                }
                                 c.a_buf.extend_from_slice(m.as_slice());
                             }
                         }

@@ -21,3 +21,7 @@ splice_pts_tolerance_frames = 0.5
 # Registration descriptor 'CUEI' in the PMT is required for M3 (ADR 0001 s13 / SCTE 35 s.8.1).
 require_registration_descriptor = true
 
+
+[video]
+# The encoder forces an IDR at every SCTE-35 splice point, which shortens the preceding GOP (never lengthens it).
+allow_short_gop = true

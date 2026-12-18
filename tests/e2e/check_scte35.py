@@ -133,7 +133,8 @@ def main(argv=None):
     pids = ts.scte35_pids()
     pid = exp.get("pid", 500)
     pmt = next(iter(ts.pmts.values()), {"streams": {}})
-    desc = pmt["streams"].get(pid, (None, b""))[1]
+    # CUEI may sit in the ES-info loop or at program level (SCTE 35 s.8.1 allows both; mpegtsmux writes it at program level).
+    desc = pmt["streams"].get(pid, (None, b""))[1] + pmt.get("prog_desc", b"")
     emit("scte35.pid", pid in pids and b"CUEI" in desc,
          f"PID {pid} stream_type 0x86 in PMT, CUEI registration descriptor {'present' if b'CUEI' in desc else 'MISSING'}" if pid in pids
          else f"no stream_type 0x86 PID {pid} in the PMT (found {pids})")

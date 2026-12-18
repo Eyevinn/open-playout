@@ -1215,3 +1215,358 @@ mod tests {
         assert_eq!(t.frames(), 2);
     }
 }
+
+// ---------------------------------------------------------------------------------
+// Live clips (M3b)
+// ---------------------------------------------------------------------------------
+
+/// Span of a live clip's timeline (it is open-ended; the scheduler cuts it).
+const LIVE_SPAN_NS: i64 = 1_000_000_000_000_000;
+
+#[derive(Clone, Copy)]
+struct LiveAnchor {
+    gen: u64,
+    /// Program timeline time of the anchor frame.
+    at_ns: i64,
+    /// Flow time that plays at `at_ns`; flow time then runs 1:1 with the timeline.
+    flow_ns: i64,
+}
+
+struct LiveState {
+    anchor: Option<LiveAnchor>,
+    segs: Vec<MediaSegment>,
+    ended: bool,
+}
+
+struct LiveShared {
+    state: Mutex<LiveState>,
+    cv: std::sync::Condvar,
+    stop: Arc<AtomicBool>,
+    ctl: Arc<Ctl>,
+    fmt: ProgramFormat,
+    label: String,
+}
+
+/// Control handle of a live clip: the driver anchors it and feeds it segment windows, the decode
+/// thread plays the segments at their flow time relative to the anchor, the engine drops frames
+/// that are behind the playhead (starvation) and fills while the queues are empty.
+#[derive(Clone)]
+pub struct LiveFeed(Arc<LiveShared>);
+
+impl LiveFeed {
+    /// Timeline time `at_ns` plays flow time `flow_ns` (start, live-edge position or resync).
+    pub fn set_anchor(&self, at_ns: i64, flow_ns: i64) {
+        let mut st = self.0.state.lock().unwrap();
+        let gen = st.anchor.map_or(1, |a| a.gen + 1);
+        st.anchor = Some(LiveAnchor {
+            gen,
+            at_ns,
+            flow_ns,
+        });
+        st.segs.retain(|s| s.end_ns > flow_ns);
+        self.0.cv.notify_all();
+    }
+
+    /// `(generation, at_ns, flow_ns)` of the current anchor; the generation changes with every
+    /// (re)anchor, the engine restarts its frame counting then.
+    pub fn anchor(&self) -> Option<(u64, i64, i64)> {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .anchor
+            .map(|a| (a.gen, a.at_ns, a.flow_ns))
+    }
+
+    /// Adds the segments of a resolved window (duplicates are ignored). A format mismatch with the
+    /// program fails the clip. `window.ended`: no more segments will come.
+    pub fn push_window(&self, w: &playout_core::ResolvedWindow) -> Result<(), String> {
+        if let Err(e) = validate_flow_format(&self.0.label, &w.format, &self.0.fmt) {
+            let msg = e.to_string();
+            self.0.ctl.set_fatal(msg.clone());
+            return Err(msg);
+        }
+        let mut st = self.0.state.lock().unwrap();
+        for s in &w.segments {
+            let known = st
+                .segs
+                .iter()
+                .any(|k| k.object_id == s.object_id && k.start_ns == s.start_ns);
+            if !known {
+                st.segs.push(s.clone());
+            }
+        }
+        st.segs.sort_by_key(|s| s.start_ns);
+        st.ended |= w.ended;
+        self.0.cv.notify_all();
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.0.stop.store(true, Ordering::Release);
+        self.0.cv.notify_all();
+    }
+}
+
+/// Opens a live clip: no segment is needed yet. The clip is on air as soon as the engine starts it
+/// (black and silence until frames arrive) and plays what [`LiveFeed`] receives.
+pub fn open_live_clip(
+    item_id: &str,
+    ctx: &OpenCtx,
+    cfg: &SegmentConfig,
+    refresh: Option<UrlRefresh>,
+) -> Result<ClipDecoder, ClipError> {
+    let label = item_label(item_id);
+    let fmt = ctx.format;
+    gst::init().map_err(|e| ClipError::Decode {
+        uri: label.clone(),
+        msg: e.to_string(),
+    })?;
+    let vq = Arc::new(BoundedQueue::new(ctx.queues.video_frames));
+    let aq = Arc::new(BoundedQueue::new(ctx.queues.audio_buffers));
+    let error = Arc::new(Mutex::new(None::<String>));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctl = Arc::new(Ctl {
+        stop: stop.clone(),
+        error: error.clone(),
+        blocked: AtomicI32::new(0),
+        branches: AtomicI32::new(0),
+        first_segment_done: AtomicBool::new(false),
+        last_activity: Mutex::new(Instant::now()),
+    });
+    let tl = Timeline::new(&fmt, 0, 0, LIVE_SPAN_NS);
+    let v = Arc::new(Mutex::new(VideoOut {
+        tl,
+        q: vq.clone(),
+        black: fmt.black_frame(),
+        next_k: 0,
+        seg_frames: 0,
+        aborted: false,
+        status: ctx.status.clone(),
+        label: label.clone(),
+    }));
+    let a = Arc::new(Mutex::new(AudioOut {
+        tl,
+        q: aq.clone(),
+        bytes_per_sample: fmt.channels as usize * crate::format::AUDIO_BYTES_PER_SAMPLE,
+        next_s: 0,
+        seg_samples: 0,
+        seen: false,
+        aborted: false,
+        status: ctx.status.clone(),
+        label: label.clone(),
+    }));
+    let shared = Arc::new(LiveShared {
+        state: Mutex::new(LiveState {
+            anchor: None,
+            segs: Vec::new(),
+            ended: false,
+        }),
+        cv: std::sync::Condvar::new(),
+        stop: stop.clone(),
+        ctl: ctl.clone(),
+        fmt,
+        label: label.clone(),
+    });
+    {
+        let (shared, v, a, ctl) = (shared.clone(), v.clone(), a.clone(), ctl.clone());
+        let (vq, aq) = (vq.clone(), aq.clone());
+        let http = cfg.http.clone();
+        let status = ctx.status.clone();
+        let stall = cfg.stall_timeout;
+        let item_id = item_id.to_string();
+        std::thread::Builder::new()
+            .name("live-decode".into())
+            .spawn(move || {
+                live_loop(
+                    &shared, &v, &a, &ctl, &vq, &aq, http, refresh, stall, &status, item_id,
+                );
+            })
+            .map_err(|e| ClipError::Decode {
+                uri: label.clone(),
+                msg: e.to_string(),
+            })?;
+    }
+    let spec = ClipSpec {
+        uri: label.clone(),
+        trim_start: None,
+        duration: None,
+    };
+    let info = MediaInfo {
+        video: Some(VideoInfo {
+            width: fmt.width,
+            height: fmt.height,
+            fps_num: fmt.fps_num as i32,
+            fps_den: fmt.fps_den as i32,
+        }),
+        audio: Some(AudioInfo {
+            sample_rate: fmt.sample_rate,
+            channels: fmt.channels,
+        }),
+        duration: None,
+    };
+    let feed = LiveFeed(shared);
+    let mut dec = ClipDecoder::external(spec, info, Some(vq), Some(aq), error, {
+        let feed = feed.clone();
+        Box::new(move || feed.stop())
+    });
+    dec.live = Some(feed);
+    Ok(dec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live_loop(
+    shared: &Arc<LiveShared>,
+    v: &Arc<Mutex<VideoOut>>,
+    a: &Arc<Mutex<AudioOut>>,
+    ctl: &Arc<Ctl>,
+    vq: &Arc<BoundedQueue<gst::Buffer>>,
+    aq: &Arc<BoundedQueue<gst::Buffer>>,
+    http: HttpConfig,
+    refresh: Option<UrlRefresh>,
+    stall: Duration,
+    status: &StatusHandle,
+    item_id: String,
+) {
+    let fmt = shared.fmt;
+    let label = shared.label.clone();
+    let job = DecodeJob {
+        segs: Vec::new(),
+        fmt,
+        stall,
+        label: label.clone(),
+        item_id: item_id.clone(),
+    };
+    // The blocking client lives on this plain thread.
+    let fetcher = SegmentFetcher::new(http);
+    let mut gen = 0u64;
+    let mut done_to = i64::MIN;
+    loop {
+        if shared.stop.load(Ordering::Acquire) || ctl.fatal().is_some() {
+            break;
+        }
+        // Wait for an anchor and the next segment that still matters.
+        let (anchor, seg) = {
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(anc) = st.anchor {
+                    if anc.gen != gen {
+                        break (anc, None);
+                    }
+                    let floor = done_to.max(anc.flow_ns);
+                    if let Some(i) = st.segs.iter().position(|s| s.end_ns > floor) {
+                        let s = st.segs.remove(i);
+                        break (anc, Some(s));
+                    }
+                }
+                st = shared
+                    .cv
+                    .wait_timeout(st, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+        };
+        if anchor.gen != gen {
+            // (Re)anchored: restart the clip timeline at the anchor flow time.
+            gen = anchor.gen;
+            let tl = Timeline::new(
+                &fmt,
+                anchor.flow_ns,
+                anchor.flow_ns,
+                anchor.flow_ns.saturating_add(LIVE_SPAN_NS),
+            );
+            {
+                let mut vo = v.lock().unwrap();
+                vo.tl = tl;
+                vo.next_k = 0;
+                vo.aborted = false;
+            }
+            {
+                let mut ao = a.lock().unwrap();
+                ao.tl = tl;
+                ao.next_s = 0;
+                ao.aborted = false;
+            }
+            vq.clear();
+            aq.clear();
+            done_to = anchor.flow_ns;
+            if let Some(s) = seg {
+                // Put it back; the next round picks it up with the fresh timeline.
+                shared.state.lock().unwrap().segs.insert(0, s);
+            }
+            continue;
+        }
+        let Some(seg) = seg else { continue };
+        let bytes = match &fetcher {
+            Ok(f) => {
+                let (res, counts) = f.fetch(&seg, &shared.stop, refresh.as_ref());
+                if counts.retries + counts.failovers > 0 {
+                    status.update(|s| {
+                        s.segment_retries += counts.retries;
+                        s.url_failovers += counts.failovers;
+                    });
+                }
+                res.map_err(|e| redact_text(&e.to_string()))
+            }
+            Err(e) => Err(format!("http client unavailable: {e}")),
+        };
+        let outcome = match bytes {
+            Err(e) => Err(e),
+            Ok(b) => decode_segment(&seg, b, &job, v, a, ctl),
+        };
+        if shared.stop.load(Ordering::Acquire) || ctl.fatal().is_some() {
+            break;
+        }
+        // A re-anchor during the decode makes this segment obsolete.
+        if shared
+            .state
+            .lock()
+            .unwrap()
+            .anchor
+            .is_some_and(|x| x.gen != gen)
+        {
+            continue;
+        }
+        match outcome {
+            Ok(()) => {
+                let mut vo = v.lock().unwrap();
+                let k_end = vo.tl.frames_before(seg.end_ns);
+                vo.fill_to(k_end);
+                drop(vo);
+                let mut ao = a.lock().unwrap();
+                let s_end = ao.tl.samples_before(seg.end_ns);
+                let seen = ao.seen;
+                ao.fill_to(s_end, seen);
+            }
+            Err(reason) => {
+                let reason = redact_text(&reason);
+                tracing::error!(clip = %label, object_id = %seg.object_id, error = %reason,
+                    "live segment failed; filling its span with black and silence");
+                let (k_end, s_end) = {
+                    let vo = v.lock().unwrap();
+                    (
+                        vo.tl.frames_before(seg.end_ns),
+                        vo.tl.samples_before(seg.end_ns),
+                    )
+                };
+                v.lock().unwrap().fill_to(k_end);
+                a.lock().unwrap().fill_to(s_end, true);
+                status.update(|s| {
+                    s.segments_failed += 1;
+                    s.last_error = Some(format!("{label} segment {}: {reason}", seg.object_id));
+                });
+                status.push_event(
+                    EventKind::SegmentFailed,
+                    Some(item_id.clone()),
+                    format!("segment {}: {reason}", seg.object_id),
+                );
+            }
+        }
+        done_to = done_to.max(seg.end_ns);
+        ctl.first_segment_done.store(true, Ordering::Release);
+    }
+    // The queues are left open: when nothing more comes the engine fills until the scheduler cuts.
+}

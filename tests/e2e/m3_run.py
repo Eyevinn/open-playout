@@ -168,6 +168,8 @@ class Ctx:
         for kv in shlex.split(os.environ.get("E2E_M3_SERVER_ENV", "")):
             k, _, v = kv.partition("=")
             e[k] = v
+        if "scte35" in need:
+            e.setdefault("SCTE35_NULL_INTERVAL_MS", "2000")  # heartbeat so PID 500 is never absent for long (tr.pid_error)
         e.update(env or {})
         self.server_log = os.path.join(self.d, "server.log")
         self.server = self.spawn(SERVER + ["run", "--playlist", os.path.join(self.d, "playlist.json"), "--srt-uri",
@@ -232,7 +234,7 @@ class Ctx:
         self.kill(self.server)
 
     # -------- finish: capture + analyses
-    def finish(self, expect=None, scte=None, expect_secs=None, wait_s=None, qg=True, check_rc=True, tsduck=True):
+    def finish(self, expect=None, scte=None, expect_secs=None, wait_s=None, qg=True, check_rc=True, tsduck=True, qg_set=()):
         t_end = time.time() + (wait_s if wait_s is not None else (expect_secs or 60) * 1.5 + 60)
         while self.server.poll() is None and time.time() < t_end:
             time.sleep(0.2)
@@ -292,7 +294,7 @@ class Ctx:
             cfg = os.path.join(ROOT, "tests", "quality", "thresholds-m3.toml")  # M3: bounded HRD slack (+ scte35.require when a 0x86 PID exists)
             r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "quality", "quality_gate.py"), self.ts, "--config", cfg,
                                 "--json", os.path.join(self.d, "quality.json"), "--text", os.path.join(self.d, "quality.txt"), "--quiet"] +
-                               (["--set", "scte35.require=false"] if not from_scte else []) + shlex.split(os.environ.get("E2E_QG_ARGS", "")), capture_output=True, text=True)
+                               (["--set", "scte35.require=false"] if not from_scte else []) + [a for kv in qg_set for a in ("--set", kv)] + shlex.split(os.environ.get("E2E_QG_ARGS", "")), capture_output=True, text=True)
             fl = [ln for ln in open(os.path.join(self.d, "quality.txt"), errors="replace").read().splitlines() if ln.startswith("[FAIL")]
             self.check("quality_gate", r.returncode == 0, f"0 FAIL (thresholds-m3.toml{', scte35.require' if from_scte else ''})" if r.returncode == 0 else "; ".join(fl[:4]))
         return cap
@@ -565,7 +567,7 @@ def live_requests(c):
 
 def parse_range(q):
     from taitime import TimeRange
-    m = re.search(r"timerange=([^&]+)", q)
+    m = re.search(r"(?:^|[&?])timerange=([^&]+)", q)
     if not m:
         return None
     from urllib.parse import unquote
@@ -593,8 +595,12 @@ def s7_body(c, longpoll, live_edge=False):
         rng = parse_range(r["query"])
         tl = r["t"] - origin_s
         playhead = epoch + int(t0_s * NS) + int(max(tl, 0) * NS)  # content position of the playhead (item starts ~ timeline 0)
+        if rng is None and "reverse_order=true" in r["query"] and "limit=1" in r["query"]:
+            continue  # head probe (newest segment): not a window listing
+        if rng is None and ("newer_than" in r["query"] or "wait_ms" in r["query"]):
+            continue  # live tail poll: bounded by newer_than
         if rng is None:
-            bad.append(f"listing without timerange at {tl:.1f}s")
+            bad.append(f"listing without timerange at {tl:.1f}s: ?{r['query'][:160]}")
             continue
         s_, e_ = rng
         if e_ is None:
@@ -640,10 +646,10 @@ def s8(c):
     o = c.start_mock(["LIVE", "X"])
     c.start_capture()
     c.admin("/_admin/live/start", {"flow": LIVE["flow"]})
-    c.start_server(playlist("s8", [live_item(o, 12, 40000), item("X", o, "X", 0, 10)]), need=("control", "live"))
+    c.start_server(playlist("s8", [live_item(o, 6, 40000), item("X", o, "X", 0, 10)]), need=("control", "live"))
     c.tl.wait_until(3)
     c.admin("/_admin/live/pause", {"flow": LIVE["flow"], "secs": 8})
-    c.finish(c.exp([exp_item("L", "LIVE", 0, 40, allow_split=True) | {"frames": None}, exp_item("X", "X", 40, 10)], min_fill_frames=50), expect_secs=50)
+    c.finish(c.exp([exp_item("L", "LIVE", 0, 40, in_s=6, allow_split=True) | {"frames": None, "first_n": None}, exp_item("X", "X", 40, 10)], min_fill_frames=50), expect_secs=50)
     ev = c.events()
     st = c.ev_find("livestarved", events=ev)
     c.check("event.LiveStarved", bool(st) and "behindns" in norm(st[0]), f"{len(st)} LiveStarved event(s)" + (", behind_ns present" if st and "behindns" in norm(st[0]) else ", behind_ns MISSING"))
@@ -724,9 +730,10 @@ def s11(c):
     c.start_server(playlist("s11", [item("A", o, "A"), item("B", o, "B")]), need=("control", "scte35"))
     t_req = c.tl.wait_until(10)
     n = item("N", o, "D", 0, 20, cues=[out_cue(500, "item_start", 3000, 10000)])
-    r = c.ctl.patch(Control.insert([n], after="A"), if_match=1, take=True)
+    r0 = c.ctl.patch(Control.insert([n], after="A"), if_match=1)
+    r = c.ctl.take("N", if_match=(r0.json or {}).get("revision", 2)) if r0.status == 200 else r0
     ea = c.resolve_ea(r, "N", t_req)
-    c.check("patch.took", r.status == 200 and ea >= t_req, repr(r))
+    c.check("patch.took", r0.status == 200 and r.status in (200, 202) and ea >= t_req, repr(r))
     time.sleep(1.5)
     ev = c.events()
     missed = [e for e in c.ev_find("cue_missed", events=ev) if 500 in list(find_key(e, "event_id"))]
@@ -734,7 +741,8 @@ def s11(c):
         {"id": "late-out", "event_id": 500, "command": "splice_insert", "out_of_network": True, "duration_s": 10.0, "late": True,
          "at": {"clip_id": 4, "anchor": "item_start", "offset_ms": 3000}}]}
     a0 = c.started_at("A") or 0.0
-    c.finish(c.exp([exp_item("A", "A", a0, ea - a0), exp_item("N", "D", ea, 20), exp_item("B", "B", ea + 20, 30)], forbid_fill=True), scte=scte, expect_secs=ea + 50)
+    c.finish(c.exp([exp_item("A", "A", a0, ea - a0), exp_item("N", "D", ea, 20), exp_item("B", "B", ea + 20, 30)], forbid_fill=True), scte=scte, expect_secs=ea + 50,
+             qg_set=("scte35.min_preroll_s=1.0",))  # a late cue (< 4 s ahead) is the point of S11; check_scte35 enforces >= 1 s
     c.require_scte35_or_skip()
     ev = c.events()
     sent = any((e.get("detail") or {}).get("late") is True and 500 in list(find_key(e, "event_id")) for e in c.ev_find("cue_sent", events=ev))
@@ -831,6 +839,44 @@ def rss_kb(pid):
         return None
 
 
+def soak_event_log_checks(c, evlog, merged):
+    """The server's exit event log (PLAYOUT_EVENT_LOG) must agree with the polled events; item_started must follow the final playlist order."""
+    if not os.path.exists(evlog):
+        c.check("eventlog.written", False, "PLAYOUT_EVENT_LOG file not written at exit")
+        return
+    try:
+        d = json.load(open(evlog))
+    except ValueError as e:
+        c.check("eventlog.written", False, f"not valid JSON: {e}")
+        return
+    evs, pl = d.get("events", []), d.get("playlist", {})
+    c.check("eventlog.written", bool(evs) and bool(pl.get("items")), f"{len(evs)} events (ring), final playlist revision {pl.get('revision')}, {len(pl.get('items') or [])} items")
+    ids = [e["id"] for e in evs]
+    c.check("eventlog.ids_monotonic", ids == sorted(ids) and len(set(ids)) == len(ids), "event ids strictly increasing")
+    missing = [i for i in ids if i not in merged]
+    c.check("eventlog.polled_superset", not missing, f"polled merge covers the exit log ({len(merged)} events polled vs {len(evs)} in the log)" if not missing else f"{len(missing)} events in the exit log never seen by polling")
+    allids = sorted(merged)
+    gaps = [b for a, b in zip(allids, allids[1:]) if b != a + 1]
+    c.check("eventlog.no_gaps", not gaps, f"{len(allids)} polled events, contiguous ids" if not gaps else f"id gaps at {gaps[:5]} (poll too slow for the event rate)")
+    started = [e for e in merged.values() if e.get("kind") == "item_started"]
+    started.sort(key=lambda e: e["at_ns"])
+    seq = [e.get("item_id") for e in started]
+    plan = [i["id"] for i in pl.get("items", [])]
+    # items edited out of the playlist (remove/replace) may be absent; the rest must start in playlist order, at increasing times
+    order_ok = [x for x in seq if x in plan] == sorted([x for x in seq if x in plan], key=plan.index)
+    c.check("timeline.order", order_ok, f"{len(seq)} item_started events follow the final playlist order" if order_ok else f"order mismatch: {seq[:12]} vs {plan[:12]}")
+    ended = {e.get("item_id"): e["at_ns"] for e in merged.values() if e.get("kind") == "item_ended"}
+    bad = []
+    for e in started:
+        it = next((i for i in pl.get("items", []) if i["id"] == e.get("item_id")), None)
+        if it is None or e.get("item_id") not in ended or it.get("start_time") or (it.get("tams") or {}).get("live_edge"):
+            continue
+        dur = it.get("duration_ms")
+        if dur and abs((ended[e["item_id"]] - e["at_ns"]) / 1e6 - dur) > 80 and not it.get("tams", {}).get("timerange", "").endswith("_)"):
+            bad.append(f"{e['item_id']}: {(ended[e['item_id']] - e['at_ns']) / 1e6:.0f} ms vs {dur} ms")
+    c.check("timeline.durations", not bad, "bounded items last their duration (+-80 ms, takes/cuts excluded)" if not bad else "; ".join(bad[:4]))
+
+
 @scenario("S14", "soak (E2E_M3_SOAK_SECS, default 600): live + bounded items, an edit every 20 s beyond the horizon, 3 takes, SCTE-35 on", ("control", "live", "scte35"), 700, heavy=True)
 def s14(c):
     secs = int(os.environ.get("E2E_M3_SOAK_SECS", "600"))
@@ -849,8 +895,10 @@ def s14(c):
         nm = names[k % 5]
         k += 1
         items.append(item(f"I{i}", o, nm, 0, 50, cues=cue_out if i % 4 == 1 else cue_in if i % 4 == 2 else None))
-    c.start_server(playlist("soak", items), need=("control", "live", "scte35"))
+    evlog = os.path.join(c.d, "events-final.json")
+    c.start_server(playlist("soak", items), need=("control", "live", "scte35"), env={"PLAYOUT_EVENT_LOG": evlog})
     t_start = time.time()
+    merged, last_id = {}, 0   # the server ring buffer keeps only the last 1000 events: merge polls by id
     rss0 = None
     take_times = [secs * 0.25, secs * 0.5, secs * 0.75]
     next_edit, cyc, errs = 20.0, 0, []
@@ -889,13 +937,24 @@ def s14(c):
                 r = c.ctl.patch(Control.remove(last[-1]), if_match=pl["revision"]) if last else None
             if r is not None and r.status not in (200, 409, 422):
                 errs.append(f"edit step {step}: {r!r}")
+        er = c.ctl.events(last_id)
+        if er.status == 200:
+            for e in (er.json.get("events", []) if isinstance(er.json, dict) else er.json or []):
+                if isinstance(e, dict) and "id" in e:
+                    merged[e["id"]] = e
+                    last_id = max(last_id, e["id"])
         time.sleep(0.5)
     rss1 = rss_kb(c.server.pid) if c.server.poll() is None else None
     c.check("edits.no_unexpected_errors", not errs, "; ".join(errs[:3]) or "all edits/takes answered 200/202 (409/422 tolerated: schedule moved)")
     ev = c.events()
-    open(os.path.join(c.d, "events.json"), "w").write(json.dumps(ev))
-    cap = c.finish(None, scte=None, wait_s=5, check_rc=False)
+    for e in ev:
+        merged[e["id"]] = e
+    open(os.path.join(c.d, "events.json"), "w").write(json.dumps(sorted(merged.values(), key=lambda e: e["id"])))
+    if c.server.poll() is None:
+        os.kill(c.server.pid, signal.SIGINT)  # graceful stop: the server writes PLAYOUT_EVENT_LOG on Ctrl-C
+    cap = c.finish(None, scte=None, wait_s=40, check_rc=False)
     c.kill_server()
+    soak_event_log_checks(c, evlog, merged)
     if rss0 and rss1:
         c.check("rss.growth", (rss1 - rss0) < 50 * 1024, f"RSS {rss0 // 1024} MB -> {rss1 // 1024} MB (limit +50 MB)")
     replay = os.environ.get("PLAYOUT_REPLAY_BIN")

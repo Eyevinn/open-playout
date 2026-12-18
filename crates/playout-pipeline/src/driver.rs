@@ -32,7 +32,7 @@ use playout_core::control::{
 };
 use playout_core::edit::{EditOp, EditRejection, EditRequest};
 use playout_core::scheduler::{
-    CutReason, Decision, Event, ResolveOutcome, Scheduler, SchedulerConfig,
+    CutReason, Decision, Event, ResolveOutcome, Scheduler, SchedulerConfig, WindowOutcome,
 };
 use playout_core::{Playlist, PlaylistItem, Preflight, ResolvedClip};
 use std::collections::{HashMap, VecDeque};
@@ -98,6 +98,11 @@ enum Msg {
     Cut {
         if_match: Option<u64>,
         reply: Reply,
+    },
+    /// A live window request finished.
+    Window {
+        seq: u64,
+        result: Result<playout_core::ResolvedWindow, String>,
     },
     Stop,
 }
@@ -219,6 +224,8 @@ impl<R: ClipResolver> SchedulerDriver<R> {
             ended: false,
             taking: None,
             taking_item: None,
+            tx: tx.clone(),
+            live_feeds: Default::default(),
         };
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -471,7 +478,12 @@ struct Driver<R: ClipResolver> {
     /// A cold take waiting for its first frame (best effort, for `/status`).
     taking: Option<playout_core::scheduler::SlotRef>,
     taking_item: Option<String>,
+    tx: Sender<Msg>,
+    /// Live clips by slot sequence, registered by their opener.
+    live_feeds: LiveFeeds,
 }
+
+type LiveFeeds = Arc<Mutex<HashMap<u64, crate::segment::LiveFeed>>>;
 
 fn unix_ns() -> i64 {
     SystemTime::now()
@@ -600,6 +612,60 @@ impl<R: ClipResolver> Driver<R> {
                 }
                 self.push_event("on_air", at_ns, None, detail);
                 self.dispatch(now, Event::OnAir { seq, at_ns });
+            }
+            Msg::Window { seq, result } => {
+                let feed = self.live_feeds.lock().unwrap().get(&seq).cloned();
+                let outcome = match result {
+                    Ok(w) => match feed.as_ref().map_or(Ok(()), |f| f.push_window(&w)) {
+                        Ok(()) => WindowOutcome::Ready(w),
+                        Err(reason) => WindowOutcome::Failed { reason },
+                    },
+                    Err(reason) => WindowOutcome::Failed { reason },
+                };
+                self.dispatch(now, Event::WindowResolved { seq, outcome });
+            }
+            Msg::Engine(EngineEvent::CueSent {
+                event_id,
+                item_id,
+                at_ns,
+                cancel,
+                late,
+                splice_pts_90k,
+            }) => {
+                if cancel {
+                    self.push_event(
+                        "cue_cancel_sent",
+                        at_ns,
+                        None,
+                        serde_json::json!({ "event_id": event_id }),
+                    );
+                } else {
+                    self.push_event(
+                        "cue_sent",
+                        at_ns,
+                        item_id,
+                        serde_json::json!({
+                            "event_id": event_id,
+                            "late": late,
+                            "splice_pts_90k": splice_pts_90k,
+                            "sent_at_ns": now,
+                        }),
+                    );
+                }
+            }
+            Msg::Engine(EngineEvent::CueDropped {
+                event_id,
+                item_id,
+                at_ns,
+                reason,
+            }) => {
+                tracing::warn!(event_id, %reason, "SCTE-35 cue dropped");
+                self.push_event(
+                    "cue_dropped",
+                    at_ns,
+                    item_id,
+                    serde_json::json!({ "event_id": event_id, "reason": reason }),
+                );
             }
             Msg::Edit {
                 request,
@@ -754,9 +820,66 @@ impl<R: ClipResolver> Driver<R> {
                     let _ = p.reply.send(Err(ControlError::Rejected(rejection.clone())));
                 }
             }
-            // Resolve windows (live, M3b), cues and IDR requests (M3c) are recorded as events only.
+            Decision::Cue(cue) => {
+                self.link.send(EngineCmd::Cue { cue: cue.clone() });
+            }
+            Decision::CueCancel {
+                event_id,
+                kind,
+                send_by_ns,
+            } => {
+                self.link.send(EngineCmd::CueCancel {
+                    event_id: *event_id,
+                    kind: *kind,
+                    send_by_ns: *send_by_ns,
+                });
+            }
+            Decision::ForceIdr { at_ns } => {
+                self.link.send(EngineCmd::ForceIdr { at_ns: *at_ns });
+            }
+            Decision::ResolveWindow { slot, window } => {
+                self.resolve_window(slot.seq, window.clone())
+            }
+            Decision::LiveAnchor {
+                slot,
+                at_ns,
+                flow_ns,
+            } => {
+                let feed = self.live_feeds.lock().unwrap().get(&slot.seq).cloned();
+                match feed {
+                    Some(f) => f.set_anchor(*at_ns, *flow_ns),
+                    None => {
+                        tracing::warn!(seq = slot.seq, "live anchor for a clip that is not open")
+                    }
+                }
+            }
+            // LiveStarved / LiveResumed / LiveResynced and CueMissed are recorded as events only.
             _ => {}
         }
+    }
+
+    /// Resolves a live window on the runtime (long-poll included) and reports it back.
+    fn resolve_window(&mut self, seq: u64, req: playout_core::WindowRequest) {
+        let Some(item) = self.sched.as_ref().and_then(|s| {
+            s.playlist()
+                .items
+                .iter()
+                .find(|i| i.id == req.item_id)
+                .cloned()
+        }) else {
+            return;
+        };
+        let (resolver, tx) = (self.resolver.clone(), self.tx.clone());
+        let limit = self.cfg.resolve_timeout + Duration::from_millis(req.wait_ms);
+        self.rt.spawn(async move {
+            let result =
+                match tokio::time::timeout(limit, resolver.resolve_window(&item, &req)).await {
+                    Ok(Ok(w)) => Ok(w),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("window resolution timed out".to_string()),
+                };
+            let _ = tx.send(Msg::Window { seq, result });
+        });
     }
 
     /// Opens the slot's clip on the engine's worker thread.
@@ -769,12 +892,16 @@ impl<R: ClipResolver> Driver<R> {
             tracing::error!(item = %item_id, "resolve requested for an unknown item");
             return;
         };
-        let open = make_open(
-            self.resolver.clone(),
-            self.rt.clone(),
-            item,
-            self.cfg.clone(),
-        );
+        let open = if item.tams.is_live() {
+            make_open_live(seq, item, self.cfg.clone(), self.live_feeds.clone())
+        } else {
+            make_open(
+                self.resolver.clone(),
+                self.rt.clone(),
+                item,
+                self.cfg.clone(),
+            )
+        };
         self.link.send(EngineCmd::Preload {
             seq,
             open: crate::engine::ClipOpen {
@@ -797,6 +924,10 @@ impl<R: ClipResolver> Driver<R> {
             _ => {
                 tracing::info!(kind = %kind, at_ns = at, item = ?item, detail = %detail, "scheduler")
             }
+        }
+        // A `cue` decision is only the plan: `cue_sent` is recorded when the section is injected.
+        if kind == "cue" {
+            return;
         }
         self.push_event(&kind, at, item, detail);
     }
@@ -847,9 +978,11 @@ impl<R: ClipResolver> Driver<R> {
             frozen_until_ns: frozen,
             now_ns: now,
             timeline_origin_unix_ns: self.origin_unix_ns,
-            live_head_lag_ns: None,
-            pending_cues: vec![],
-            taking: self.taking.clone(),
+            live_head_lag_ns: s
+                .live_status(now)
+                .and_then(|l| l.head_ns.map(|h| h - l.playhead_flow_ns)),
+            pending_cues: s.pending_cues(),
+            taking: s.taking().or_else(|| self.taking.clone()),
         };
     }
 }
@@ -965,6 +1098,23 @@ fn make_open<R: ClipResolver>(
             })
         };
         open_clip_with(&clip, ctx, &cfg.segment, Some(refresh))
+    })
+}
+
+/// Opener of a live item: no resolution up front. The clip is created empty and registered under its
+/// slot sequence; window results and anchors arrive through its [`crate::segment::LiveFeed`].
+fn make_open_live(
+    seq: u64,
+    item: PlaylistItem,
+    cfg: Arc<DriverConfig>,
+    feeds: LiveFeeds,
+) -> crate::engine::OpenFn {
+    Box::new(move |ctx| {
+        let dec = crate::segment::open_live_clip(&item.id, ctx, &cfg.segment, None)?;
+        if let Some(f) = dec.live.clone() {
+            feeds.lock().unwrap().insert(seq, f);
+        }
+        Ok(dec)
     })
 }
 

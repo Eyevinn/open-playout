@@ -16,8 +16,8 @@ gstreamer-pbutils.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+# FFI to libgstmpegts: gstreamer-mpegts 0.23 has no safe API for SCTE section events (SPIKE-M3.md).
+gstreamer-mpegts-sys = { version = "0.23", features = ["v1_20"] }
 
 [dev-dependencies]
 tempfile = "3"
-# Spike only (examples/spike_m3.rs, tests/spike_scte35.rs): FFI to libgstmpegts (no safe SCTE/section-event API in gstreamer-mpegts 0.23).
-gstreamer-mpegts-sys = { version = "0.23", features = ["v1_20"] }

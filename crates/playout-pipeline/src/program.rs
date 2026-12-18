@@ -23,6 +23,7 @@ use anyhow::{anyhow, Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
+use gstreamer_mpegts_sys as mpegts;
 use gstreamer_video as gst_video;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +39,35 @@ pub enum Output {
     File(PathBuf),
     /// Discard (tests).
     Null,
+}
+
+/// Smallest filler data NAL unit: start code (4) + header (1) + trailing bits (1).
+const FILLER_MIN: usize = 6;
+
+/// Position and length of the run of 0xFF bytes in the filler data NAL unit (type 12) of an access
+/// unit, i.e. the bytes that can be dropped without touching the picture.
+fn filler_run(d: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 4 < d.len() {
+        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && d[i + 3] & 0x1F == 12 {
+            let from = i + 4;
+            let n = d[from..].iter().take_while(|b| **b == 0xFF).count();
+            return (n > 0).then_some((from, n));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// SCTE-35 output on the transport stream (`mpegtsmux scte-35-pid`). `None` in
+/// [`ProgramConfig::scte35`] = no SCTE-35 PID in the PMT.
+#[derive(Debug, Clone, Copy)]
+pub struct Scte35Out {
+    /// PID of the SCTE-35 sections.
+    pub pid: u16,
+    /// Heartbeat (`splice_null`) interval in ms, 0 = off. The muxer property is in 90 kHz ticks and
+    /// defaults to 300 s, so it is always set explicitly.
+    pub null_interval_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +97,8 @@ pub struct ProgramConfig {
     pub qp_min: u32,
     /// Delay between (re)connect attempts of the output.
     pub reconnect_delay: Duration,
+    /// SCTE-35 PID and heartbeat (None = off).
+    pub scte35: Option<Scte35Out>,
 }
 
 impl ProgramConfig {
@@ -89,6 +121,7 @@ impl ProgramConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(140),
             reconnect_delay: Duration::from_secs(1),
+            scte35: None,
         }
     }
 
@@ -112,6 +145,9 @@ pub struct ProgramPipeline {
     video: gst_app::AppSrc,
     audio: gst_app::AppSrc,
     venc: gst::Element,
+    /// Video sink pad of the muxer: SCTE-35 sections are sent here so they are ordered with the video.
+    vmux_pad: Option<gst::Pad>,
+    scte_pid: Option<u16>,
     format: ProgramFormat,
     shared: Arc<Shared>,
     status: StatusHandle,
@@ -203,6 +239,12 @@ impl ProgramPipeline {
         // 7 TS packets (1316 bytes) per buffer: one SRT payload.
         mux.set_property("alignment", 7i32);
         mux.set_property("latency", 100_000_000u64);
+        if let Some(sc) = cfg.scte35 {
+            // SAFETY-free: plain GObject properties. Ticks are 90 kHz.
+            mux.set_property("scte-35-pid", sc.pid as u32);
+            mux.set_property("scte-35-null-interval", (sc.null_interval_ms * 90) as u32);
+            unsafe { mpegts::gst_mpegts_initialize() };
+        }
 
         // Decouples the muxer thread from the sink (SRT back-pressure) and satisfies the
         // sink's latency query.
@@ -267,11 +309,77 @@ impl ProgramPipeline {
             .context("linking audio branch")?;
         gst::Element::link_many([&mux, &outq, &sink]).context("linking mux to sink")?;
 
+        // Exact CBR: x264's rate control does not count every byte of the byte stream (it is a few
+        // bytes per picture off), so the elementary stream drifts against the declared HRD rate and a
+        // long run eventually underflows (or overflows) the CPB. Keep the cumulative size on the declared
+        // rate by shrinking the encoder's filler data NAL unit when ahead and appending one when behind.
+        if let Some(pad) = vcaps.static_pad("src") {
+            let per_au =
+                cfg.video_bitrate_kbps as f64 * 1000.0 / 8.0 * f.fps_den as f64 / f.fps_num as f64;
+            // picture count, target size, actual size, last pts
+            let st = Mutex::new((0u64, 0.0f64, 0u64, None::<gst::ClockTime>));
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
+                    let mut g = st.lock().unwrap();
+                    let pts = buf.pts();
+                    if g.3.zip(pts).is_some_and(|(a, b)| b < a) {
+                        *g = (0, 0.0, 0, None); // timeline restarted
+                    }
+                    g.3 = pts;
+                    let mut size = buf.size() as u64;
+                    if g.0 == 0 {
+                        g.1 = size as f64; // anchor on the first picture
+                    } else {
+                        g.1 += per_au;
+                    }
+                    g.0 += 1;
+                    let delta = size as f64 - (g.1 - g.2 as f64);
+                    if delta >= 1.0 {
+                        // Ahead of the declared rate: shrink the filler data NAL unit of this picture.
+                        let shrunk = buf.map_readable().ok().and_then(|map| {
+                            let (from, len) = filler_run(map.as_slice())?;
+                            let cut = (delta as usize).min(len);
+                            let mut v = map.as_slice().to_vec();
+                            v.drain(from..from + cut);
+                            Some((v, cut))
+                        });
+                        if let Some((v, cut)) = shrunk.filter(|(_, c)| *c > 0) {
+                            let mut nb = gst::Buffer::from_mut_slice(v);
+                            let _ = buf.copy_into(
+                                nb.get_mut().unwrap(),
+                                gst::BufferCopyFlags::FLAGS
+                                    | gst::BufferCopyFlags::TIMESTAMPS
+                                    | gst::BufferCopyFlags::META,
+                                ..,
+                            );
+                            size -= cut as u64;
+                            *buf = nb;
+                        }
+                    }
+                    g.2 += size;
+                    let deficit = g.1 - g.2 as f64;
+                    // Behind: append a filler data NAL unit (start code, header 0x0C, 0xFF, trailing bits).
+                    if deficit >= FILLER_MIN as f64 {
+                        let total = deficit as usize;
+                        let mut v = Vec::with_capacity(total);
+                        v.extend_from_slice(&[0, 0, 0, 1, 0x0C]);
+                        v.resize(total - 1, 0xFF);
+                        v.push(0x80);
+                        g.2 += total as u64;
+                        buf.make_mut().append_memory(gst::Memory::from_mut_slice(v));
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let vmux_pad = vcaps.static_pad("src").and_then(|p| p.peer());
         Ok(Self {
             pipeline,
             video,
             audio,
             venc: venc.clone(),
+            vmux_pad,
+            scte_pid: cfg.scte35.map(|c| c.pid),
             format: f,
             shared: Arc::new(Shared {
                 epoch: AtomicU64::new(0),
@@ -362,6 +470,31 @@ impl ProgramPipeline {
             if !pad.send_event(ev) {
                 tracing::debug!("encoder ignored the force-key-unit request");
             }
+        }
+    }
+
+    /// Injects one raw `splice_info_section` (built by `playout_core::scte35`, `pts_adjustment` 0,
+    /// `pts_time` = program running time) as an mpegts-section event on the muxer's video pad.
+    ///
+    /// The muxer keeps one pending section per aggregate cycle (one video frame): the caller must
+    /// not send more than one per frame (the engine queues them). Returns false when SCTE-35 is not
+    /// configured or the event was not accepted.
+    pub fn inject_scte35(&self, section: &[u8]) -> bool {
+        let (Some(pid), Some(pad)) = (self.scte_pid, self.vmux_pad.as_ref()) else {
+            return false;
+        };
+        // SAFETY: gst_mpegts_section_new takes ownership of a g_malloc'ed copy of the bytes; the
+        // event takes ownership of the section.
+        unsafe {
+            let p = gst::glib::ffi::g_malloc(section.len()) as *mut u8;
+            std::ptr::copy_nonoverlapping(section.as_ptr(), p, section.len());
+            let sec = mpegts::gst_mpegts_section_new(pid, p, section.len());
+            if sec.is_null() {
+                return false;
+            }
+            let ev: gst::Event =
+                gst::glib::translate::from_glib_full(mpegts::gst_event_new_mpegts_section(sec));
+            pad.send_event(ev)
         }
     }
 

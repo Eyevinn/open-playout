@@ -1,7 +1,9 @@
 //! `ClipResolver` backed by `tams-client`: one client per TAMS store origin, built lazily
 //! from a shared auth configuration (ADR 0001 §14).
 
-use playout_core::{FlowFormat, PlaylistItem, Preflight, ResolvedClip};
+use playout_core::{
+    FlowFormat, PlaylistItem, Preflight, ResolvedClip, ResolvedWindow, WindowRequest,
+};
 use playout_pipeline::{ClipResolver, ResolveError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -77,6 +79,10 @@ impl TamsResolver {
             return Ok(c.clone());
         }
         let mut b = TamsClient::builder(origin.clone());
+        // Poll interval for gateways that ignore `newer_than`/`wait_ms` (C2).
+        if let Some(ms) = live_poll_ms(std::env::var("PLAYOUT_LIVE_POLL_MS").ok().as_deref()) {
+            b = b.live_poll(std::time::Duration::from_millis(ms));
+        }
         match self.cfg.mode {
             None => b = b.no_auth(),
             Some(AuthMode::Static) => match &self.cfg.api_token {
@@ -126,6 +132,14 @@ impl TamsResolver {
     }
 }
 
+/// `PLAYOUT_LIVE_POLL_MS`: 10..=60000 ms; anything else keeps the client default (500 ms).
+fn live_poll_ms(v: Option<&str>) -> Option<u64> {
+    v?.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|m| (10..=60_000).contains(m))
+}
+
 fn map_err(e: TamsError) -> ResolveError {
     match &e {
         TamsError::Gone { .. } => ResolveError::Gone(e.to_string()),
@@ -144,6 +158,18 @@ impl ClipResolver for TamsResolver {
     async fn resolve(&self, item: &PlaylistItem) -> Result<ResolvedClip, ResolveError> {
         let client = self.client_for(&item.tams.store)?;
         client.resolve(item).await.map_err(map_err)
+    }
+
+    async fn resolve_window(
+        &self,
+        item: &PlaylistItem,
+        req: &WindowRequest,
+    ) -> Result<ResolvedWindow, ResolveError> {
+        let client = self.client_for(&item.tams.store)?;
+        client
+            .resolve_window(&item.tams, req)
+            .await
+            .map_err(map_err)
     }
 
     async fn preflight(
@@ -166,6 +192,22 @@ mod tests {
             api_token: Some("secret-token".into()),
             static_token_origins: origins.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_poll_env_parsing() {
+        assert_eq!(live_poll_ms(Some("250")), Some(250));
+        assert_eq!(live_poll_ms(Some(" 500 ")), Some(500));
+        for bad in [
+            None,
+            Some(""),
+            Some("x"),
+            Some("0"),
+            Some("5"),
+            Some("999999"),
+        ] {
+            assert_eq!(live_poll_ms(bad), None, "{bad:?}");
         }
     }
 
