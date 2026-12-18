@@ -1075,6 +1075,14 @@ fn decode_segment(
             if ctl.blocked.load(Ordering::Acquire) == 0
                 && ctl.last_activity.lock().unwrap().elapsed() > limit
             {
+                tracing::warn!(
+                    expected = expected,
+                    drained = ctl.branches_eos.load(Ordering::Acquire),
+                    branches = ctl.branches.load(Ordering::Acquire),
+                    eos_seen,
+                    trace = ?trace.lock().unwrap(),
+                    "decoder stalled"
+                );
                 return Err(if limit == NO_STREAM_TIMEOUT {
                     "no media stream found in segment".into()
                 } else {
