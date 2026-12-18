@@ -1438,6 +1438,12 @@ fn cut_and_take_land_on_the_announced_frame() {
         "b started {b_start}, announced {cut_at}"
     );
     wait_for(20, "b 1 s", || ctl.view().now_ns >= b_start + SEC);
+    // d enters the pre-roll window when b goes on air; a take is only warm once it is open.
+    wait_for(20, "d ready", || {
+        ctl.events_since(0)
+            .iter()
+            .any(|e| e.kind == "item_ready" && e.item_id.as_deref() == Some("d"))
+    });
     let take = w.rt.block_on(ctl.take("d", Some(rev))).unwrap();
     let take_at = take.expected_at_ns.expect("warm take knows its time");
     wait_for(30, "finished", || run.playout.is_finished());
