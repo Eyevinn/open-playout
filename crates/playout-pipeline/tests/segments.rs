@@ -2,6 +2,9 @@
 //! MPEG-TS segments (1280x720@25 H.264 + AAC 48 kHz) generated with videotestsrc /
 //! audiotestsrc. Frame-exactness is proven by comparing decoded frame hashes against a
 //! reference decode of the same segments; continuity by analysing the produced TS.
+// Newer clippy suggests std APIs newer than our MSRV (1.87).
+#![allow(unknown_lints)]
+#![allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
