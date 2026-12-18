@@ -1,4 +1,4 @@
-//! ICE server handling for the WHEP endpoint (decisions D6, D8, D9 of `docs/milestones/M4.md`).
+//! ICE server handling for the WHEP endpoint (decisions D6, D8, D9 of `docs/ARCHITECTURE.md`).
 //!
 //! Pure functions, no I/O: time is injected so tests are deterministic. Secrets only travel inside
 //! [`SecretString`]; the derived REST credential is deliberately exposed only by [`link_headers`]

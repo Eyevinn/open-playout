@@ -1,4 +1,4 @@
-//! `application/problem+json` errors with stable codes (contract C4, `docs/milestones/M3.md`).
+//! `application/problem+json` errors with stable codes (contract C4, `docs/ARCHITECTURE.md`).
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

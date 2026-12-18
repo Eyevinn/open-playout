@@ -1,4 +1,4 @@
-//! HTTP control API (contract C4, `docs/milestones/M3.md`; hand-maintained [`openapi.json`](OPENAPI_JSON)).
+//! HTTP control API (contract C4, `docs/ARCHITECTURE.md`; hand-maintained [`openapi.json`](OPENAPI_JSON)).
 //!
 //! Router, optional bearer auth, request log, problem+json errors, error mapping, the OpenAPI
 //! document and the handlers behind [`PlayoutControl`]. While the pipeline is not up

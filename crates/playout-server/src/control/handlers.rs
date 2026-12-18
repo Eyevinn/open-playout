@@ -1,4 +1,4 @@
-//! Thin axum handlers for the control API (contract C4, `docs/milestones/M3.md`).
+//! Thin axum handlers for the control API (contract C4, `docs/ARCHITECTURE.md`).
 //!
 //! They only parse the HTTP shape (JSON body, `If-Match`), call [`PlayoutControl`] and map errors
 //! with `ApiError::from`. Bodies are read as raw bytes so a malformed body is a 400

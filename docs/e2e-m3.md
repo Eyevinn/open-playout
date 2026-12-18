@@ -1,6 +1,6 @@
 # M3 end-to-end harness (S1-S15)
 
-Spec: `docs/milestones/M3.md` (agent-team repo). Run: `scripts/e2e-m3.sh [list|all|fast|selftest|S1 S2 ...]`.
+Spec: `docs/ARCHITECTURE.md`. Run: `scripts/e2e-m3.sh [list|all|fast|selftest|S1 S2 ...]`.
 
 ## Pieces
 | File | Purpose |

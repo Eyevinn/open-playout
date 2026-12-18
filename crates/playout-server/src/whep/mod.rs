@@ -1,4 +1,4 @@
-//! WHEP confidence monitor signalling (M4, `docs/milestones/M4.md` C2/C3). **Phase 0 stub**: types,
+//! WHEP confidence monitor signalling (M4, `docs/ARCHITECTURE.md` C2/C3). **Phase 0 stub**: types,
 //! routes and function signatures are frozen; handlers answer 501 `not_implemented` until the
 //! whep-engineer fills them in. Only `MonitorHandle` (from `playout-pipeline`) is used: no
 //! GStreamer types here.

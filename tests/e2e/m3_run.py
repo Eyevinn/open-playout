@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M3 end-to-end scenario runner (S1..S15 of docs/milestones/M3.md). Driven by scripts/e2e-m3.sh; stdlib only.
+"""M3 end-to-end scenario runner (S1..S15 of docs/ARCHITECTURE.md). Driven by scripts/e2e-m3.sh; stdlib only.
 
     python3 -I tests/e2e/m3_run.py [list | all | fast | S1 S2 ...]
 

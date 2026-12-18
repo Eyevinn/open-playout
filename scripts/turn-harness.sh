@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# coturn test harness for the M4 WHEP/TURN work (docs/milestones/M4.md, QA item 1). Test-only: loopback, throwaway CA, random secrets.
+# coturn test harness for the M4 WHEP/TURN work (docs/ARCHITECTURE.md, QA item 1). Test-only: loopback, throwaway CA, random secrets.
 #
 # Usage:
 #   scripts/turn-harness.sh start [PROFILE] [--tcp-port N] [--tls-port N] [--min-port N] [--max-port N] [--secret S (REST profiles: test-chosen secret, e.g. a sentinel)]

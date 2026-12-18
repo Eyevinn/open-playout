@@ -1,5 +1,5 @@
 """Shared helpers for the M3 e2e harness (stdlib only): media/flow definitions, mock config builder, playlist item
-builders, the control-API client (C4 in docs/milestones/M3.md) and a timeline clock.
+builders, the control-API client (C4 in docs/ARCHITECTURE.md) and a timeline clock.
 
 Nothing here needs the new server features; the client is written against the C4 contract and checked in
 `m3_selftest.py` against a tiny in-process fake control API.

@@ -48,7 +48,7 @@ pub struct EditApplied {
 }
 
 /// Why a control request failed. `Rejected` covers scheduler-level rejections; the others come
-/// from pre-flight and the engine. Each maps to a stable HTTP `code` (see `docs/milestones/M3.md` C4).
+/// from pre-flight and the engine. Each maps to a stable HTTP `code` (see `docs/ARCHITECTURE.md` C4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
     /// Rejected by the pure edit rules (`revision_conflict`, `frozen_horizon`, `unknown_item`, `invalid_playlist`).

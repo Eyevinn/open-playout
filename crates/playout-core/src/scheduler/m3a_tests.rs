@@ -1,4 +1,4 @@
-//! M3a: edits, take, cut, hard-timed items, replay (scenarios S1-S6b of `docs/milestones/M3.md`).
+//! M3a: edits, take, cut, hard-timed items, replay (scenarios S1-S6b of `docs/ARCHITECTURE.md`).
 
 use super::*;
 use crate::edit::{EditOp, InsertPosition};

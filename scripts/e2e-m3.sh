@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Milestone 3 end-to-end verification (live playlist edits, live TAMS flows, SCTE-35): see docs/milestones/M3.md S1-S15 and docs/e2e-m3.md.
+# Milestone 3 end-to-end verification (live playlist edits, live TAMS flows, SCTE-35): see docs/ARCHITECTURE.md S1-S15 and docs/e2e-m3.md.
 #
 # Usage: scripts/e2e-m3.sh [list | all | fast | S1 S2 ...]
 #   list   scenario table      fast  everything except the heavy S14 (soak, 10 min) and S15 (M2/M1 regression)

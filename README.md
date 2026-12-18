@@ -1,10 +1,175 @@
 # open-playout
 
-Playout video server in Rust + GStreamer. Reads a playlist of TAMS references, plays it out as
-MPEG-TS over SRT, and provides a WHEP endpoint as confidence monitor.
+A playout video server in Rust and GStreamer. It reads a **playlist of [TAMS](https://github.com/bbc/tams)
+references**, plays it out as one continuous **MPEG-TS over SRT** stream (caller mode), and offers a **WHEP**
+endpoint as a confidence monitor that shows what is on air. The playlist can be edited while on air over an HTTP API,
+items can follow live TAMS flows, and SCTE-35 cues defined on playlist items are injected into the stream.
 
-Design decisions: see ADR 0001 in `Eyevinn/agent-team-open-playout` (`docs/adr/`).
-
-```bash
-cargo run -p playout-server -- examples/playlist.json
 ```
+playlist ► scheduler ► TAMS client ► clip pipelines ► program pipeline ► srtsink ► SRT listener / srt-splice
+ ▲ edits (HTTP)                                              └─ tap ► monitor pipeline ► WHEP (WebRTC via TURN)
+```
+
+It runs on plain CPU (x264 + AAC), keeps no state on disk, is configured only through environment variables, and is
+packaged as a container image that can be imported as an Eyevinn Open Source Cloud (Liivo) block.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ADR 0001](docs/adr/0001-playout-architecture.md).
+
+**Status: v0.1.0, early release.** See [Limits and known limitations](#limits-and-known-limitations).
+
+## Quick start
+
+Container (SRT caller towards a receiver or an [srt-splice](https://github.com/Eyevinn/srt-splice) endpoint):
+
+```sh
+docker build -t open-playout .
+docker run --rm -p 8080:8080 \
+  -e PLAYOUT_SRT_URI='srt://relay.example.com:9000?streamid=playout-1' \
+  -e PLAYOUT_PLAYLIST_JSON="$(cat examples/playlist.json)" \
+  open-playout
+curl -i localhost:8080/ready
+```
+
+A prebuilt image at `ghcr.io/eyevinn/open-playout` is planned for version tags and is not published yet.
+Without a playlist the server starts empty (black and silence) and waits for `PUT /playlist`.
+
+From source (Rust stable, GStreamer 1.20+ with the base, good, bad, ugly and libav plugin sets, libnice and libsrt):
+
+```sh
+cargo build --release
+# receive the stream
+gst-launch-1.0 srtsrc uri='srt://:9000?mode=listener' ! tsdemux ! fakesink   # or: ffplay "srt://:9000?mode=listener"
+# play
+PLAYOUT_SRT_URI='srt://127.0.0.1:9000?streamid=test' \
+  cargo run --release -p playout-server -- run --playlist examples/playlist.json
+```
+
+`examples/playlist.json` points at a placeholder TAMS store; set the `store` and `flow_id` values to your own
+[eyevinn-tams-gateway](https://github.com/Eyevinn/tams-gateway) or other TAMS store. A single local file can be played
+with `playout-server play --file clip.ts --srt-uri ... [--loop]` (clip must match the program format).
+
+## Playlist format
+
+```json
+{ "id": "evening", "revision": 1, "loop": false, "items": [
+  { "id": "a", "title": "Opening",
+    "tams": { "store": "https://tams.example.com", "flow_id": "<uuid>", "timerange": "[0:0_30:0)" },
+    "scte35": [ { "type": "splice_out", "event_id": 1001, "anchor": "item_end", "offset_ms": -5000,
+                  "duration_ms": 120000, "auto_return": true } ] },
+  { "id": "b", "start_time": "2026-12-24T20:00:00Z", "on_overrun": "cut",
+    "tams": { "store": "https://tams.example.com", "flow_id": "<uuid>", "timerange": "[0:0_60:0)" } },
+  { "id": "live", "duration_ms": 600000,
+    "tams": { "store": "https://tams.example.com", "flow_id": "<uuid>", "timerange": "[0:0_" } } ] }
+```
+
+- `timerange` is a TAMS timerange (`sec:nanosec`, exact integer arithmetic). An open end (`"[0:0_"`) or `live_edge`
+  makes a **live item**, which needs a `duration_ms` budget.
+- Items without `start_time` follow the previous item; with `start_time` (RFC 3339) they are hard-timed. On overrun
+  the previous item is cut by default (`PLAYOUT_HARD_TIME_OVERRUN`: `cut`, `extend`, `skip_next`, or per item
+  `on_overrun`); an underrun is filled with black.
+- Every clip must match the program format (default 1280x720@25, 48 kHz stereo, H.264/AAC in MPEG-TS flows); mismatches
+  are rejected or replaced by black/silence, never converted.
+
+### TAMS authentication
+`TAMS_AUTH_MODE`: `none` (default), `static` (`TAMS_API_TOKEN` sent as bearer) or `osc` (`OSC_ACCESS_TOKEN` is exchanged
+for a short-lived service token). `TAMS_URL` lists the gateway origins a token may be sent to; presigned object URLs
+are fetched without credentials. Secrets never appear in playlists or logs.
+
+## Control API
+
+One HTTP port (`HTTP_PORT`, default 8080); the full contract is served at `GET /openapi.json`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /playlist` | Current playlist and `ETag` (its revision) |
+| `PUT /playlist`, `PATCH /playlist` | Replace, insert, remove, replace-item, append. `If-Match: <revision>` is mandatory (428 if missing, 409 if stale). Edits touching the frozen horizon (default 10 s) are rejected with 422 unless `take` is requested |
+| `POST /take`, `POST /cut` | Put an item on air now / end the on-air item now |
+| `GET /status`, `GET /events` | On-air item, next items, fill counters; recent scheduler events |
+| `GET /health`, `GET /ready`, `GET /version` | Liveness, readiness (503 until the pipeline runs), version |
+| `POST /whep`, `GET /monitor`, `GET /monitor/status` | WHEP monitor, viewer page, monitor status |
+
+`CONTROL_API_TOKEN` (optional) protects the control routes and `/whep` with a bearer token. If it is unset the API is
+open and a warning is logged, and the server binds `0.0.0.0` by default (`CONTROL_ADDR`). Errors are
+`application/problem+json` with stable codes.
+
+```sh
+REV=$(curl -s -H "Authorization: Bearer $T" localhost:8080/playlist | jq .revision)
+curl -X PUT localhost:8080/playlist -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+     -H "If-Match: $REV" -d @examples/playlist.json
+```
+
+## SCTE-35
+
+Cues are defined per playlist item (`splice_insert` out/in with duration and auto-return, or `time_signal` with
+segmentation descriptors), relative to the item start or end. They are sent 5-8 s ahead on a dedicated PID
+(`SCTE35_PID`, default 500) with a forced IDR at every splice point and a `splice_null` heartbeat
+(`SCTE35_NULL_INTERVAL_MS`). `SCTE35_ENABLED=false` turns it off.
+
+## WHEP confidence monitor and TURN
+
+`/monitor` is a minimal browser viewer; `POST /whep` accepts a recvonly SDP offer (H.264 constrained baseline + Opus).
+The monitor is a separate low-bitrate pipeline (default 640x360@15, 800 kbit/s, max 4 viewers) that can not affect
+the SRT output.
+
+The platform ingress is HTTP(S) only, so WebRTC media must be **relayed over TCP or TLS TURN**. Set
+`WHEP_ICE_TRANSPORT_POLICY=relay` and `WHEP_TURN_URLS=turn:host:3478?transport=tcp` (or `turns:host:5349?transport=tcp`),
+with static credentials or a TURN REST secret (`WHEP_TURN_SECRET`). In relay-only mode the server and the answer
+contain only relay candidates and the server needs no UDP port at all. `turns:` is handled by an in-process TLS shim
+because libnice does not speak real TLS to TURN servers (see the ADR).
+
+## Configuration and deployment
+
+Every setting is an environment variable with a safe default; the full list, with sensitive variables marked, is in
+**[docs/BLOCK.md](docs/BLOCK.md)**.
+
+**As a Liivo/OSC block.** The root `Dockerfile` builds a single non-root image with GStreamer and all plugins. Import
+the repository in the OSC builder and set the port, public paths, memory and options given in
+[docs/BLOCK.md](docs/BLOCK.md#importing-as-a-block); `catalog/service.json` carries the proposed catalog metadata.
+Pass sensitive options as `{{secrets.NAME}}` references. The image publishes no UDP port: SRT is outbound (use an
+`eyevinn-srt-splice` block as rendezvous) and WebRTC goes through TURN.
+
+## Limits and known limitations
+
+- Early release (v0.1.0): the API and environment names may still change.
+- Program format defaults to 1280x720@25, 48 kHz stereo; there is no scaling, frame-rate or audio conversion, so media
+  must be prepared in that format. Other formats via `PLAYOUT_FORMAT` have had little testing.
+- No separate audio flows (`audio_flows` is rejected); only MPEG-TS (H.264/AAC) and the gateway's muxed multi flows.
+- No persistence: edits are lost on restart, and the initial playlist must be supplied again.
+- WHEP: ICE restart is not supported (501); the first viewer starts the monitor encoders (resource growth while
+  watched); `turns:` needs the built-in TLS shim; only one H.264/Opus offer shape is accepted.
+- Without `CONTROL_API_TOKEN` the control API is unauthenticated.
+- Tested with GStreamer 1.26 (the image) and 1.28, libnice 0.1.24 and coturn 4.18. **Not yet validated with a real
+  browser on a real network, nor with a range of real SRT receivers or downstream SCTE-35 consumers.**
+- Live flows: `head` lookup is verified against a mock gateway only. Thin read-gap margins in some SRT end-to-end scenarios.
+- Memory sizing of the block under real media load is an estimate (1024 MiB proposed).
+
+## Testing
+
+```sh
+cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+scripts/e2e-m1.sh all            # local file to SRT, quality gate (needs ffmpeg, gst-launch; TSDuck optional)
+scripts/e2e-m2.sh               # TAMS playlist against a mock gateway
+scripts/e2e-m3.sh all           # live edits, live flows, SCTE-35
+scripts/e2e-m4.sh               # WHEP monitor and TURN (needs coturn)
+```
+
+See [docs/e2e-m2.md](docs/e2e-m2.md), [docs/e2e-m3.md](docs/e2e-m3.md) and [docs/quality-gate.md](docs/quality-gate.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Please keep `cargo fmt`, `cargo clippy -D warnings` and `cargo test --workspace`
+green, keep `playout-core` free of GStreamer and network dependencies, and never let a failure stop the SRT output
+(fall back to black/silence and log). Report security issues as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). Parts of the TAMS/OSC client are adapted from
+[Eyevinn/strom](https://github.com/Eyevinn/strom) (Apache-2.0).
+
+## About Eyevinn Technology
+
+Eyevinn Technology is an independent consultant firm specialized in video and streaming. Independent in a way that we
+are not commercially tied to any platform or technology vendor. As our way to innovate and push the industry forward
+we develop proof-of-concepts and tools. The things we learn and the code we write we share with the industry in
+[blogs](https://eyevinntechnology.medium.com/) and by open sourcing the code we have written.
+
+Want to know more about Eyevinn and how it is to work here? Contact us via https://www.eyevinn.se.

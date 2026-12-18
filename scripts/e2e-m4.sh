@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Milestone 4 end-to-end verification (WHEP confidence monitor + TURN): see docs/milestones/M4.md W0-W16.
+# Milestone 4 end-to-end verification (WHEP confidence monitor + TURN): see docs/ARCHITECTURE.md W0-W16.
 #
 # Usage: scripts/e2e-m4.sh [list | selftest | all | fast | W1 W2 ...]   (add --browser-only/--no-browser via E2E_M4_SKIP=W12)
 #   list      scenario table           selftest  QA tooling only (coturn harness + whep-client + mock WHEP server), no product needed

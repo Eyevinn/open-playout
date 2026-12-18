@@ -1,48 +1,223 @@
 {
-  "_note": "Proposed catalog entry (not submitted; shape follows eyevinn-srt-whep / eyevinn-srt-splice as read from the catalog). Secrets are passed as {{secrets.NAME}}.",
+  "_note": "Proposed catalog entry, not submitted. Shape follows the read-only catalog entries eyevinn-srt-splice, eyevinn-srt-whep and eyevinn-tams-gateway. The per-option 'env' key is an addition for documentation; the platform is assumed to derive the variable from the PascalCase name (confirm on first import). Import steps: docs/BLOCK.md.",
   "serviceId": "eyevinn-open-playout",
   "kind": "instance",
   "title": "Open Playout",
   "category": "media",
   "license": "APACHE-2.0",
   "repoUrl": "https://github.com/Eyevinn/open-playout",
-  "documentationUrl": "https://github.com/Eyevinn/open-playout/blob/main/docs/BLOCK.md",
+  "documentationUrl": "https://github.com/Eyevinn/open-playout#readme",
   "iconUrl": null,
   "instanceNoun": "playout",
-  "description": "Open Playout plays a playlist of TAMS references out as continuous MPEG-TS over SRT (caller mode, for example towards srt-splice), with SCTE-35 cues and a WebRTC (WHEP) confidence monitor. Stateless; the playlist is edited live over an HTTP control API with an OpenAPI spec.",
-  "image": "ghcr.io/eyevinn/open-playout",
+  "description": "Open Playout plays a playlist of TAMS references out as one continuous MPEG-TS over SRT stream (caller mode, for example towards an srt-splice block), with SCTE-35 cues and a WebRTC (WHEP) confidence monitor. The playlist can be edited live over an HTTP API with an OpenAPI spec. CPU only, stateless, configured through environment variables.",
+  "dockerfile": "Dockerfile",
   "port": 8080,
-  "healthPath": "/health",
-  "readyPath": "/ready",
-  "versionPath": "/version",
-  "openApiPath": "/openapi.json",
   "deployConfig": {
+    "api-docs-path": "/openapi.json",
     "memory-mib": "1024",
     "public-paths": "^/monitor,^/health,^/ready,^/version",
     "use-stable-image": "true"
   },
+  "health": {
+    "liveness": "/health",
+    "readiness": "/ready",
+    "version": "/version"
+  },
   "options": [
-    { "name": "name", "label": "Name", "type": "string", "description": "Name of the playout instance", "regexValidator": "^\\w+$", "mandatory": true },
-    { "name": "SrtUri", "env": "PLAYOUT_SRT_URI", "label": "SRT output URI", "type": "string", "secret": true, "mandatory": true, "description": "srt://HOST:PORT?streamid=ID (caller mode, e.g. an srt-splice endpoint); may contain the passphrase" },
-    { "name": "PlaylistUrl", "env": "PLAYOUT_PLAYLIST_URL", "label": "Initial playlist URL", "type": "string", "description": "URL of the initial playlist JSON (optional; empty start is allowed)" },
-    { "name": "PlaylistJson", "env": "PLAYOUT_PLAYLIST_JSON", "label": "Initial playlist JSON", "type": "string", "description": "Inline initial playlist (optional)" },
-    { "name": "Format", "env": "PLAYOUT_FORMAT", "label": "Program format", "type": "string", "description": "WxH@FPS, default 1280x720@25", "regexValidator": "^\\d+x\\d+@\\d+$" },
-    { "name": "VideoBitrateKbps", "env": "PLAYOUT_VIDEO_BITRATE_KBPS", "label": "Video bitrate (kbit/s)", "type": "number" },
-    { "name": "AudioBitrateKbps", "env": "PLAYOUT_AUDIO_BITRATE_KBPS", "label": "Audio bitrate (kbit/s)", "type": "number" },
-    { "name": "ControlApiToken", "env": "CONTROL_API_TOKEN", "label": "Control API token", "type": "string", "secret": true, "description": "Optional bearer token; unset means no API authentication" },
-    { "name": "HardTimeOverrun", "env": "PLAYOUT_HARD_TIME_OVERRUN", "label": "Hard-time overrun policy", "type": "string", "enums": ["cut", "extend", "skip_next"] },
-    { "name": "FrozenHorizonMs", "env": "PLAYOUT_FROZEN_HORIZON_MS", "label": "Frozen horizon (ms)", "type": "number" },
-    { "name": "Scte35Enabled", "env": "SCTE35_ENABLED", "label": "SCTE-35 enabled", "type": "string", "enums": ["true", "false"] },
-    { "name": "TamsAuthMode", "env": "TAMS_AUTH_MODE", "label": "TAMS auth mode", "type": "string", "enums": ["none", "static", "osc"] },
-    { "name": "TamsUrl", "env": "TAMS_URL", "label": "TAMS gateway origin(s)", "type": "string", "description": "Origins the static token may be sent to (comma separated)" },
-    { "name": "TamsApiToken", "env": "TAMS_API_TOKEN", "label": "TAMS API token", "type": "string", "secret": true },
-    { "name": "OscAccessToken", "env": "OSC_ACCESS_TOKEN", "label": "OSC access token", "type": "string", "secret": true },
-    { "name": "WhepEnabled", "env": "WHEP_ENABLED", "label": "WHEP monitor enabled", "type": "string", "enums": ["true", "false"] },
-    { "name": "WhepTurnUrls", "env": "WHEP_TURN_URLS", "label": "TURN URLs", "type": "string", "description": "turn:host:3478?transport=tcp or turns:host:5349?transport=tcp; WebRTC is relay-only when set" },
-    { "name": "WhepTurnUsername", "env": "WHEP_TURN_USERNAME", "label": "TURN username", "type": "string" },
-    { "name": "WhepTurnCredential", "env": "WHEP_TURN_CREDENTIAL", "label": "TURN credential", "type": "string", "secret": true },
-    { "name": "WhepTurnSecret", "env": "WHEP_TURN_SECRET", "label": "TURN REST shared secret", "type": "string", "secret": true },
-    { "name": "WhepMaxViewers", "env": "WHEP_MAX_VIEWERS", "label": "Max monitor viewers", "type": "number" }
-  ],
-  "optionsNote": "Full variable list with defaults: docs/BLOCK.md. 'secret' options must be {{secrets.NAME}} references. Field names beyond those seen on existing entries (env, secret, image, port, *Path) are proposals; confirm against the platform's block schema before submitting."
+    {
+      "name": "name",
+      "label": "Name",
+      "type": "string",
+      "enums": [],
+      "description": "Name of playout",
+      "regexValidator": "^\\w+$",
+      "mandatory": true
+    },
+    {
+      "name": "PlayoutSrtUri",
+      "env": "PLAYOUT_SRT_URI",
+      "label": "SRT output URI",
+      "type": "string",
+      "enums": [],
+      "description": "SRT destination in caller mode: srt://HOST:PORT?streamid=ID[&passphrase=..&latency=..]",
+      "extendedDescription": "Typically an eyevinn-srt-splice endpoint. The URI may contain the passphrase, so pass it as a secret.",
+      "mandatory": true,
+      "sensitive": true
+    },
+    {
+      "name": "PlayoutPlaylistUrl",
+      "env": "PLAYOUT_PLAYLIST_URL",
+      "label": "Initial playlist URL",
+      "type": "string",
+      "enums": [],
+      "description": "URL of an initial playlist JSON, fetched at start",
+      "extendedDescription": "Optional. Without a playlist the server starts empty (black) and waits for PUT /playlist."
+    },
+    {
+      "name": "PlayoutPlaylistJson",
+      "env": "PLAYOUT_PLAYLIST_JSON",
+      "label": "Initial playlist JSON",
+      "type": "string",
+      "enums": [],
+      "description": "Inline initial playlist JSON (wins over the URL)"
+    },
+    {
+      "name": "PlayoutFormat",
+      "env": "PLAYOUT_FORMAT",
+      "label": "Program format",
+      "type": "string",
+      "enums": [],
+      "description": "WIDTHxHEIGHT@FPS, default 1280x720@25 (audio 48 kHz stereo)",
+      "regexValidator": "^\\d+x\\d+@\\d+$"
+    },
+    {
+      "name": "PlayoutVideoBitrateKbps",
+      "env": "PLAYOUT_VIDEO_BITRATE_KBPS",
+      "label": "Video bitrate (kbit/s)",
+      "type": "number",
+      "enums": [],
+      "description": "Program video CBR bitrate, default 4000"
+    },
+    {
+      "name": "PlayoutAudioBitrateKbps",
+      "env": "PLAYOUT_AUDIO_BITRATE_KBPS",
+      "label": "Audio bitrate (kbit/s)",
+      "type": "number",
+      "enums": [],
+      "description": "Program audio bitrate, default 128"
+    },
+    {
+      "name": "PlayoutHardTimeOverrun",
+      "env": "PLAYOUT_HARD_TIME_OVERRUN",
+      "label": "Hard-time overrun policy",
+      "type": "string",
+      "enums": [
+        "cut",
+        "extend",
+        "skip_next"
+      ],
+      "description": "What to do when an item overruns a hard-timed next item, default cut"
+    },
+    {
+      "name": "PlayoutFrozenHorizonMs",
+      "env": "PLAYOUT_FROZEN_HORIZON_MS",
+      "label": "Frozen horizon (ms)",
+      "type": "number",
+      "enums": [],
+      "description": "Items starting within this horizon cannot be edited without a take, default 10000"
+    },
+    {
+      "name": "ControlApiToken",
+      "env": "CONTROL_API_TOKEN",
+      "label": "Control API token",
+      "type": "string",
+      "enums": [],
+      "description": "Optional bearer token for the control API and /whep",
+      "extendedDescription": "If unset the API has no authentication and a warning is logged. Public paths are open regardless.",
+      "sensitive": true
+    },
+    {
+      "name": "Scte35Enabled",
+      "env": "SCTE35_ENABLED",
+      "label": "SCTE-35 enabled",
+      "type": "string",
+      "enums": [
+        "true",
+        "false"
+      ],
+      "description": "Inject SCTE-35 cues from the playlist, default true"
+    },
+    {
+      "name": "TamsAuthMode",
+      "env": "TAMS_AUTH_MODE",
+      "label": "TAMS auth mode",
+      "type": "string",
+      "enums": [
+        "none",
+        "static",
+        "osc"
+      ],
+      "description": "How to authenticate to the TAMS gateway, default none"
+    },
+    {
+      "name": "TamsUrl",
+      "env": "TAMS_URL",
+      "label": "TAMS gateway origins",
+      "type": "string",
+      "enums": [],
+      "description": "Comma separated gateway origins the TAMS token may be sent to"
+    },
+    {
+      "name": "TamsApiToken",
+      "env": "TAMS_API_TOKEN",
+      "label": "TAMS API token",
+      "type": "string",
+      "enums": [],
+      "description": "Static bearer token for the TAMS gateway (mode static)",
+      "sensitive": true
+    },
+    {
+      "name": "OscAccessToken",
+      "env": "OSC_ACCESS_TOKEN",
+      "label": "OSC access token",
+      "type": "string",
+      "enums": [],
+      "description": "OSC personal access token exchanged for a service token (mode osc)",
+      "sensitive": true
+    },
+    {
+      "name": "WhepEnabled",
+      "env": "WHEP_ENABLED",
+      "label": "WHEP monitor enabled",
+      "type": "string",
+      "enums": [
+        "true",
+        "false"
+      ],
+      "description": "Enable the WebRTC confidence monitor, default true"
+    },
+    {
+      "name": "WhepTurnUrls",
+      "env": "WHEP_TURN_URLS",
+      "label": "TURN URLs",
+      "type": "string",
+      "enums": [],
+      "description": "Comma separated turn:/turns: URLs, e.g. turn:host:3478?transport=tcp",
+      "extendedDescription": "When set, WebRTC is relay-only (no UDP exposure needed). Required for the monitor to work behind an HTTP-only ingress."
+    },
+    {
+      "name": "WhepTurnUsername",
+      "env": "WHEP_TURN_USERNAME",
+      "label": "TURN username",
+      "type": "string",
+      "enums": [],
+      "description": "Static TURN username"
+    },
+    {
+      "name": "WhepTurnCredential",
+      "env": "WHEP_TURN_CREDENTIAL",
+      "label": "TURN credential",
+      "type": "string",
+      "enums": [],
+      "description": "Static TURN password",
+      "sensitive": true
+    },
+    {
+      "name": "WhepTurnSecret",
+      "env": "WHEP_TURN_SECRET",
+      "label": "TURN REST secret",
+      "type": "string",
+      "enums": [],
+      "description": "Shared secret for TURN REST credentials (wins over static credentials)",
+      "sensitive": true
+    },
+    {
+      "name": "WhepMaxViewers",
+      "env": "WHEP_MAX_VIEWERS",
+      "label": "Max monitor viewers",
+      "type": "number",
+      "enums": [],
+      "description": "Maximum concurrent monitor viewers, default 4"
+    }
+  ]
 }

@@ -1,4 +1,4 @@
-//! WHEP confidence monitor (M4, `docs/milestones/M4.md` C1). The public API is frozen here; the
+//! WHEP confidence monitor (M4, `docs/ARCHITECTURE.md` C1). The public API is frozen here; the
 //! implementation is a separate monitor pipeline with per-viewer `webrtcbin` (see `actor.rs`),
 //! fed by a non-blocking tap on the program's raw frames (`tap.rs`). No HTTP and no axum in this
 //! crate; GStreamer lives here only.
