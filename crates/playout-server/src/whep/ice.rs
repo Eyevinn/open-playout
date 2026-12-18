@@ -96,7 +96,12 @@ pub fn session_ice(cfg: &IceSettings, shim: &TlsShims, now_unix: u64) -> Session
     }
     for url in cfg.turn_urls.iter().filter(|u| is_turn(u)) {
         let relay = cfg.policy == IcePolicy::Relay;
-        let mapped = if url.starts_with("turns:") || relay {
+        let udp = relay_protocol(url) == "udp";
+        let mapped = if relay && udp && cfg.allow_udp {
+            // Opt-in (`WHEP_TURN_ALLOW_UDP`): libnice allocates over UDP itself, from a real host
+            // interface socket (the loopback-only local address is not forced for this URL).
+            with_transport(url)
+        } else if url.starts_with("turns:") || relay {
             // libnice would send plaintext on turns://, and under relay policy it only reaches
             // loopback: everything goes through a forwarder; no forwarder (e.g. UDP) -> dropped.
             match shim.map(url) {
@@ -135,11 +140,15 @@ pub fn relay_protocol(url: &str) -> &'static str {
     }
 }
 
-/// Distinct relay protocols of the configured TURN URLs, in order of first appearance.
+/// Distinct relay protocols the server can use, in order of first appearance. Under relay policy
+/// UDP URLs only count when `WHEP_TURN_ALLOW_UDP` is set (otherwise they are dropped server side).
 pub fn relay_protocols(cfg: &IceSettings) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for u in cfg.turn_urls.iter().filter(|u| is_turn(u)) {
         let p = relay_protocol(u);
+        if p == "udp" && cfg.policy == IcePolicy::Relay && !cfg.allow_udp {
+            continue;
+        }
         if !out.contains(&p) {
             out.push(p);
         }
@@ -315,6 +324,7 @@ mod tests {
             static_cred: None,
             rest: None,
             tls_ca_file: None::<std::path::PathBuf>,
+            allow_udp: false,
         }
     }
 
@@ -480,6 +490,58 @@ mod tests {
         let c = client_ice_servers(&s, 0, true);
         assert_eq!(c.len(), 2);
         assert_eq!(c[1].urls[0], "turn:t:3479?transport=tcp");
+    }
+
+    #[tokio::test]
+    async fn relay_allow_udp_keeps_udp_direct_and_mixed_list_works() {
+        let mut s = settings();
+        s.stun_urls.clear();
+        s.turn_urls = vec![
+            "turn:udp.test:30034".into(),
+            "turn:t:3479?transport=tcp".into(),
+            "turns:t:5349?transport=tcp".into(),
+        ];
+        s.static_cred = Some(("a".into(), SecretString::new("b")));
+        // default: UDP dropped, only the forwarders remain
+        let shims = TlsShims::start_with(&s.turn_urls, None, true)
+            .await
+            .unwrap();
+        let sess = session_ice(&s, &shims, 0);
+        assert_eq!(sess.servers.len(), 2);
+        assert!(sess
+            .servers
+            .iter()
+            .all(|x| x.urls[0].starts_with("turn:127.0.0.1:")));
+        assert_eq!(relay_protocols(&s), vec!["tcp", "tls"]);
+        // opt-in: UDP URL passes unchanged (explicit transport), forwarders kept
+        s.allow_udp = true;
+        let sess = session_ice(&s, &shims, 0);
+        let urls: Vec<_> = sess.servers.iter().flat_map(|x| x.urls.clone()).collect();
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[0], "turn:udp.test:30034?transport=udp");
+        assert!(urls[1..].iter().all(|u| u.starts_with("turn:127.0.0.1:")));
+        assert_eq!(sess.policy, IcePolicy::Relay);
+        assert!(sess.servers[0].credential.is_some());
+        assert_eq!(relay_protocols(&s), vec!["udp", "tcp", "tls"]);
+    }
+
+    #[test]
+    fn relay_allow_udp_only_udp_list_is_usable() {
+        let mut s = settings();
+        s.turn_urls = vec!["turn:udp.test:30034?transport=udp".into()];
+        s.static_cred = Some(("a".into(), SecretString::new("b")));
+        assert!(session_ice(&s, &TlsShims::none(), 0)
+            .servers
+            .iter()
+            .all(|x| x.urls[0].starts_with("stun:")));
+        assert!(relay_protocols(&s).is_empty());
+        s.allow_udp = true;
+        let sess = session_ice(&s, &TlsShims::none(), 0);
+        assert_eq!(
+            sess.servers.last().unwrap().urls[0],
+            "turn:udp.test:30034?transport=udp"
+        );
+        assert_eq!(relay_protocols(&s), vec!["udp"]);
     }
 
     #[tokio::test]

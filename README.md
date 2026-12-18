@@ -26,7 +26,7 @@ playlist ► scheduler ► TAMS client ► clip pipelines ► program pipeline �
 - **Simple to run.** CPU only (x264 + AAC), no state on disk, configured by environment variables, packaged for
   Eyevinn Open Source Cloud (Liivo).
 
-**Status: v0.1.0, early release.** See [Limits and known limitations](#limits-and-known-limitations).
+**Status: v0.1.1, early release.** See [Limits and known limitations](#limits-and-known-limitations).
 
 **Contents:** [Quick start](#quick-start) · [Playlist format](#playlist-format) · [Control API](#control-api) ·
 [SCTE-35](#scte-35) · [WHEP monitor and TURN](#whep-confidence-monitor-and-turn) ·
@@ -135,6 +135,14 @@ with static credentials or a TURN REST secret (`WHEP_TURN_SECRET`). In relay-onl
 contain only relay candidates and the server needs no UDP port at all. `turns:` is handled by an in-process TLS shim
 because libnice does not speak real TLS to TURN servers (see the ADR).
 
+If the only TURN server available is UDP-only (for example the OSC uTURN block), set `WHEP_TURN_ALLOW_UDP=true`
+(default `false`) together with the relay policy and a `turn:host:port?transport=udp` URL. The server's own
+webrtcbin then allocates over UDP from a normal host-interface socket (the loopback-only local address used for
+TCP/TLS forwarding is not forced for UDP), still gathers and answers only relay candidates, and `turn_protocols` /
+`selected_pair.relay_protocol` in `GET /monitor/status` report `udp`. Mixed udp/tcp/tls lists work. This needs
+**outbound UDP from the container** (no inbound UDP). It is verified against a local coturn (UDP profile,
+`scripts/e2e-m4.sh W17`), not in a real browser through OSC uTURN.
+
 ## Configuration and deployment
 
 Every setting is an environment variable with a safe default; the full list, with sensitive variables marked, is in
@@ -148,7 +156,7 @@ Pass sensitive options as `{{secrets.NAME}}` references. The image publishes no 
 
 ## Limits and known limitations
 
-- Early release (v0.1.0): the API and environment names may still change.
+- Early release (v0.1.1): the API and environment names may still change.
 - Program format defaults to 1280x720@25, 48 kHz stereo; there is no scaling, frame-rate or audio conversion, so media
   must be prepared in that format. Other formats via `PLAYOUT_FORMAT` have had little testing.
 - No separate audio flows (`audio_flows` is rejected); only MPEG-TS (H.264/AAC) and the gateway's muxed multi flows.

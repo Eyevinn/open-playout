@@ -1842,3 +1842,89 @@ fn live_starvation_fills_then_resumes_at_the_playhead() {
     }
     assert!(checked > 40, "checked {checked}");
 }
+
+/// Regression (deployment defect): one undecodable first segment must only black/silence-fill
+/// its own 2 s span; the following segments of the same clip still play and the clip does not
+/// fail on its start timeout.
+#[test]
+fn undecodable_first_segment_does_not_kill_the_clip() {
+    let _g = serial();
+    let w = world();
+    let pool = pool();
+    let segs: Vec<&Seg> = (0..7).map(|i| &pool[i % 4]).collect();
+    let media = publish(&w.server, "a", &segs, FLOW_BASE);
+    w.server
+        .route("/a/0.ts", Route::Body(Arc::new(vec![0x42; 50_000])));
+    let a = clip("a", media, FLOW_BASE, FLOW_BASE + 14 * SEC);
+    let pl = playlist(&["a"], false);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run(
+        &w,
+        &pl,
+        MapResolver {
+            clips: [("a".to_string(), a)].into_iter().collect(),
+            failing: Default::default(),
+            calls: Default::default(),
+            delays: Default::default(),
+        },
+        &out,
+    );
+    let p = run.playout;
+    wait_finished(&p, 60);
+    let st = p.wait();
+    assert_eq!(st.clips_failed, 0, "{st:?}");
+    assert_eq!(st.clips_completed, 1, "{st:?}");
+    assert_eq!(st.segments_failed, 1, "{st:?}");
+    assert_eq!(st.fill_video_frames, 50, "{st:?}");
+    let ts = analyze_ts(&out);
+    assert_eq!(ts.video_pts.len(), 350);
+    assert_continuous(&ts);
+}
+
+/// Regression (deployment defect): an EMPTY playlist must still produce an output carrying
+/// PAT/PMT, black video and silent audio from the start (nothing was sent before).
+#[test]
+fn empty_playlist_outputs_black_and_silence() {
+    let _g = serial();
+    let w = world();
+    let pl = Playlist::from_json_allow_empty(r#"{"id":"pl","loop":false,"items":[]}"#).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.ts");
+    let run = start_run_cfg(
+        &w,
+        &pl,
+        MapResolver {
+            clips: Default::default(),
+            failing: Default::default(),
+            calls: Default::default(),
+            delays: Default::default(),
+        },
+        &out,
+        SchedulerConfig {
+            allow_idle: true,
+            ..cfg_short()
+        },
+    );
+    let p = run.playout;
+    wait_for(20, "black frames on an empty playlist", || {
+        p.status().fill_video_frames >= 75
+    });
+    let st = p.status();
+    assert_eq!(st.output, OutputState::Up, "{st:?}");
+    p.stop();
+    let st = p.wait();
+    assert_eq!(st.clips_failed + st.items_skipped, 0, "{st:?}");
+    let ts = analyze_ts(&out);
+    assert!(
+        ts.video_pts.len() >= 50,
+        "video frames: {}",
+        ts.video_pts.len()
+    );
+    assert!(
+        ts.audio_pts.len() >= 50,
+        "audio frames: {}",
+        ts.audio_pts.len()
+    );
+    assert_continuous(&ts);
+}

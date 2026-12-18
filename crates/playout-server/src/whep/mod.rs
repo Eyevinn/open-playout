@@ -67,6 +67,9 @@ pub struct IceSettings {
     /// Extra PEM CA for the `turns:` shim (`WHEP_TURN_CA_FILE`).
     #[allow(dead_code)] // read through WhepArgs (shim start), not via IceSettings
     pub tls_ca_file: Option<PathBuf>,
+    /// `WHEP_TURN_ALLOW_UDP`: under relay policy keep `turn:` UDP URLs for the server's own
+    /// webrtcbin (needs outbound UDP from the host; default false = UDP URLs dropped).
+    pub allow_udp: bool,
 }
 
 /// WHEP surface configuration.

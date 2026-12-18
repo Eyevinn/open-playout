@@ -475,6 +475,8 @@ struct Engine {
     last_video_filler: bool,
     a_underflow: bool,
     last_backlog_warn: Option<Instant>,
+    /// When the engine was created (idle-start grace in commanded mode).
+    born: Instant,
     black: gst::Buffer,
     silence: gst::Buffer,
     /// Scheduler-driven mode state; `None` = pull mode (`ClipSource`).
@@ -509,6 +511,10 @@ struct Tail {
     active: Box<Active>,
     cut: gst::ClockTime,
 }
+
+/// Commanded mode: how long the engine waits for a first command before it starts the output
+/// grid with fill on its own.
+const IDLE_START_GRACE: Duration = Duration::from_secs(1);
 
 struct CmdMode {
     rx: std::sync::mpsc::Receiver<EngineCmd>,
@@ -578,6 +584,7 @@ impl Engine {
             last_video_filler: true,
             a_underflow: false,
             last_backlog_warn: None,
+            born: Instant::now(),
             cm: None,
         }
     }
@@ -727,6 +734,21 @@ impl Engine {
                 self.init_cursors(now);
                 tracing::warn!("output restarted; timeline kept continuous");
             }
+        }
+        if !self.started
+            && self.born.elapsed() >= IDLE_START_GRACE
+            && self
+                .cm
+                .as_ref()
+                .is_some_and(|c| c.pre.is_empty() && c.ops.is_empty())
+        {
+            // Nothing was scheduled (empty playlist, or the first item is still being resolved):
+            // the output must still carry black, silence and PAT/PMT from the start rather
+            // than stay mute until the first clip. The grid runs on; a later clip lands on it.
+            tracing::info!(
+                "no item scheduled yet; starting the program grid with black and silence"
+            );
+            self.init_cursors(now);
         }
         if self.started {
             self.tick(now);
@@ -1358,7 +1380,10 @@ impl Engine {
                 let min_video = self.cfg.queues.video_frames.min(20);
                 let min_audio = self.cfg.queues.audio_buffers.min(30);
                 let ok = |q: &Option<Arc<crate::queue::BoundedQueue<gst::Buffer>>>, min: usize| {
-                    q.as_ref().is_none_or(|q| q.len() >= min || q.is_closed())
+                    // A full queue cannot buffer more: waiting for `min` would deadlock the clip
+                    // (e.g. few, large silence-fill buffers after a failed first segment).
+                    q.as_ref()
+                        .is_none_or(|q| q.len() >= min || q.is_closed() || q.is_full())
                 };
                 if c.dec.live.is_some()
                     || (ok(&c.dec.video, min_video) && ok(&c.dec.audio, min_audio))

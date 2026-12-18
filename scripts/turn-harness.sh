@@ -2,7 +2,7 @@
 # coturn test harness for the M4 WHEP/TURN work (docs/ARCHITECTURE.md, QA item 1). Test-only: loopback, throwaway CA, random secrets.
 #
 # Usage:
-#   scripts/turn-harness.sh start [PROFILE] [--tcp-port N] [--tls-port N] [--min-port N] [--max-port N] [--secret S (REST profiles: test-chosen secret, e.g. a sentinel)]
+#   scripts/turn-harness.sh start [PROFILE] [--udp-port N] [--tcp-port N] [--tls-port N] [--min-port N] [--max-port N] [--secret S (REST profiles: test-chosen secret, e.g. a sentinel)]
 #   scripts/turn-harness.sh env      [-q]    print `export ...` lines for the running instance (secrets included: eval it, do not log it)
 #   scripts/turn-harness.sh status           running? ports, profile, dir
 #   scripts/turn-harness.sh log [N]          tail the coturn log (default 40 lines)
@@ -18,12 +18,15 @@
 #   tcp-static  plain TCP only,        static long-term user               [W2 with WHEP_TURN_USERNAME/CREDENTIAL]
 #   tls-static  TLS only,              static long-term user
 #   both-static TCP + TLS,             static long-term user
-# No profile enables UDP or DTLS client listeners (--no-udp --no-dtls). Everything binds to 127.0.0.1.
+#   udp-rest    UDP only :3478 (--udp-port N overrides), TURN REST          [WHEP_TURN_ALLOW_UDP test; like the OSC uTURN block]
+#   udp-static  UDP only,              static long-term user
+# Only the udp-* profiles enable a UDP client listener; no profile enables DTLS (--no-dtls). Everything binds to 127.0.0.1.
 #
 # Output of `env` (all values random per run, nothing is committed; state lives in a 0700 temp dir):
 #   TURN_HARNESS_DIR TURN_HARNESS_PROFILE TURN_HARNESS_PID TURN_HOST(127.0.0.1) TURN_TCP_PORT TURN_TLS_PORT(or empty) TURN_REALM
 #   TURN_CA_FILE        PEM of the throwaway CA that signed the server cert (use as WHEP_TURN_CA_FILE / --turns-ca)
 #   TURN_WRONG_CA_FILE  PEM of an unrelated CA (must be rejected: W3 negative case)
+#   TURN_URL_UDP        turn:127.0.0.1:3478?transport=udp (udp-* profiles)
 #   TURN_URL_TCP        turn:127.0.0.1:3478?transport=tcp      TURN_URL_TLS  turns:127.0.0.1:5349?transport=tcp   (only the ones the profile serves)
 #   rest profiles:   TURN_SECRET (-> WHEP_TURN_SECRET), TURN_USER_LABEL=playout
 #   static profiles: TURN_USERNAME, TURN_CREDENTIAL (-> WHEP_TURN_USERNAME / WHEP_TURN_CREDENTIAL)
@@ -43,11 +46,11 @@ rand() { openssl rand -hex "${1:-16}"; }
 
 cmd_start() {
   need turnserver openssl lsof
-  local fixed_secret="" profile=tcp-rest tcp_port=3478 tls_port=5349 minp=49160 maxp=49200
+  local fixed_secret="" profile=tcp-rest udp_port=3478 tcp_port=3478 tls_port=5349 minp=49160 maxp=49200
   if [[ $# -gt 0 && "$1" != --* ]]; then profile="$1"; shift; fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --tcp-port) tcp_port="$2"; shift 2;; --tls-port) tls_port="$2"; shift 2;;
+      --tcp-port) tcp_port="$2"; shift 2;; --udp-port) udp_port="$2"; shift 2;; --tls-port) tls_port="$2"; shift 2;;
       --min-port) minp="$2"; shift 2;; --max-port) maxp="$2"; shift 2;; --secret) fixed_secret="$2"; shift 2;;
       *) die "unknown option $1" 2;;
     esac
@@ -55,8 +58,9 @@ cmd_start() {
   local transports auth
   case "$profile" in
     tcp-rest) transports=tcp; auth=rest;; tls-rest) transports=tls; auth=rest;; both-rest) transports=both; auth=rest;;
+    udp-rest) transports=udp; auth=rest;; udp-static) transports=udp; auth=static;;
     tcp-static) transports=tcp; auth=static;; tls-static) transports=tls; auth=static;; both-static) transports=both; auth=static;;
-    *) die "unknown profile '$profile' (tcp-rest|tls-rest|both-rest|tcp-static|tls-static|both-static)" 2;;
+    *) die "unknown profile '$profile' (tcp-rest|tls-rest|both-rest|tcp-static|tls-static|both-static|udp-rest|udp-static)" 2;;
   esac
   if alive; then die "already running (dir $(dir_of)); run 'stop' first"; fi
   mkdir -p "$ROOT/target"
@@ -74,7 +78,7 @@ cmd_start() {
 
   # --- credentials: random per run ---
   local secret="" user="" cred=""
-  local args=(--no-udp --no-dtls --no-cli --listening-ip="$HOST" --relay-ip="$HOST" --realm="$REALM" --allow-loopback-peers
+  local args=(--no-dtls --no-cli --listening-ip="$HOST" --relay-ip="$HOST" --realm="$REALM" --allow-loopback-peers
               --min-port="$minp" --max-port="$maxp" --fingerprint --no-multicast-peers --pidfile="$d/pid" --log-file="$d/coturn.log"
               --simple-log --no-stdout-log --verbose --total-quota=200 --user-quota=100 --stale-nonce=600
               --cert="$d/server.pem" --pkey="$d/server.key")
@@ -85,7 +89,9 @@ cmd_start() {
     user="u$(rand 4)"; cred="$(rand 16)"
     args+=(--lt-cred-mech --user="$user:$cred")
   fi
+  [[ $transports != udp ]] && args+=(--no-udp)
   case "$transports" in
+    udp)  args+=(--listening-port="$udp_port" --no-tcp --no-tls);;
     tcp)  args+=(--listening-port="$tcp_port" --no-tls);;
     tls)  args+=(--no-tcp --tls-listening-port="$tls_port");;
     both) args+=(--listening-port="$tcp_port" --tls-listening-port="$tls_port");;
@@ -103,8 +109,11 @@ cmd_start() {
   for i in $(seq 1 50); do
     kill -0 "$pid" 2>/dev/null || break
     local up=1
-    [[ $transports != tls ]] && { lsof -nP -iTCP:"$tcp_port" -sTCP:LISTEN >/dev/null 2>&1 || up=0; }
-    [[ $transports != tcp ]] && { lsof -nP -iTCP:"$tls_port" -sTCP:LISTEN >/dev/null 2>&1 || up=0; }
+    if [[ $transports == udp ]]; then lsof -nP -iUDP:"$udp_port" >/dev/null 2>&1 || up=0
+    else
+      [[ $transports != tls ]] && { lsof -nP -iTCP:"$tcp_port" -sTCP:LISTEN >/dev/null 2>&1 || up=0; }
+      [[ $transports != tcp ]] && { lsof -nP -iTCP:"$tls_port" -sTCP:LISTEN >/dev/null 2>&1 || up=0; }
+    fi
     [[ $up == 1 ]] && { ok=1; break; }
     sleep 0.1
   done
@@ -119,13 +128,15 @@ cmd_start() {
     echo "TURN_TRANSPORTS=$transports"
     echo "TURN_HARNESS_PID=$pid"
     echo "TURN_HOST=$HOST"
-    echo "TURN_TCP_PORT=$([[ $transports != tls ]] && echo "$tcp_port")"
-    echo "TURN_TLS_PORT=$([[ $transports != tcp ]] && echo "$tls_port")"
+    echo "TURN_UDP_PORT=$([[ $transports == udp ]] && echo "$udp_port")"
+    echo "TURN_TCP_PORT=$([[ $transports != tls && $transports != udp ]] && echo "$tcp_port")"
+    echo "TURN_TLS_PORT=$([[ $transports != tcp && $transports != udp ]] && echo "$tls_port")"
     echo "TURN_REALM=$REALM"
     echo "TURN_CA_FILE=$d/ca.pem"
     echo "TURN_WRONG_CA_FILE=$d/wrong-ca.pem"
-    [[ $transports != tls ]] && echo "TURN_URL_TCP=turn:$HOST:$tcp_port?transport=tcp"
-    [[ $transports != tcp ]] && echo "TURN_URL_TLS=turns:$HOST:$tls_port?transport=tcp"
+    [[ $transports == udp ]] && echo "TURN_URL_UDP=turn:$HOST:$udp_port?transport=udp"
+    [[ $transports != tls && $transports != udp ]] && echo "TURN_URL_TCP=turn:$HOST:$tcp_port?transport=tcp"
+    [[ $transports != tcp && $transports != udp ]] && echo "TURN_URL_TLS=turns:$HOST:$tls_port?transport=tcp"
     if [[ $auth == rest ]]; then echo "TURN_SECRET=$secret"; echo "TURN_USER_LABEL=playout"; else echo "TURN_USERNAME=$user"; echo "TURN_CREDENTIAL=$cred"; fi
     true
   } > "$d/env"
@@ -152,14 +163,17 @@ cmd_log() { alive || die "not running"; tail -n "${1:-40}" "$(dir_of)/coturn.log
 cmd_allocations() {
   alive || die "not running"
   local d log; d="$(dir_of)"; log="$d/coturn.log"
-  local tcp_port tls_port succ authe sess_tcp=0 sess_tls=0
+  local tcp_port tls_port udp_port succ authe sess_tcp=0 sess_tls=0 sess_udp=0
   tcp_port="$(grep '^TURN_TCP_PORT=' "$d/env" | cut -d= -f2)"; tls_port="$(grep '^TURN_TLS_PORT=' "$d/env" | cut -d= -f2)"
+  udp_port="$(grep '^TURN_UDP_PORT=' "$d/env" | cut -d= -f2)"
+  # UDP client sockets are not logged with the local port; one "allocation new" line per allocation
+  [[ -n "$udp_port" ]] && sess_udp="$(grep -c 'allocation new' "$log" 2>/dev/null || true)"
   succ="$(grep -c 'ALLOCATE processed, success' "$log" 2>/dev/null || true)"
   authe="$(grep -cE 'user <[^>]+>: incoming packet .* error (401|438)' "$log" 2>/dev/null || true)"
   # one "allocation new" line per allocation, carrying the session id; the transport is the local port of that session's "closed"/"new" line
   [[ -n "$tcp_port" ]] && sess_tcp="$(grep -E 'session [0-9]+' "$log" | grep -E "local 127.0.0.1:$tcp_port," | grep -oE 'session [0-9]+' | sort -u | wc -l | tr -d ' ')"
   [[ -n "$tls_port" ]] && sess_tls="$(grep -E 'session [0-9]+' "$log" | grep -E "local 127.0.0.1:$tls_port," | grep -oE 'session [0-9]+' | sort -u | wc -l | tr -d ' ')"
-  echo "allocate_success=${succ:-0} allocate_auth_errors=${authe:-0}  (401/438 for an identified user = bad/expired credential) sessions_on_tcp_port=${sess_tcp} sessions_on_tls_port=${sess_tls}"
+  echo "allocate_success=${succ:-0} allocate_auth_errors=${authe:-0}  (401/438 for an identified user = bad/expired credential) sessions_on_tcp_port=${sess_tcp} sessions_on_tls_port=${sess_tls} sessions_on_udp_port=${sess_udp}"
 }
 
 # W2: the playout process must not own a UDP socket bound to a non-loopback address. Also reports any UDP socket at all.

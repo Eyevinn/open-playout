@@ -319,7 +319,9 @@ impl AudioOut {
         }
         let mut left = n;
         while left > 0 {
-            let c = left.min(48_000);
+            // Same granularity as decoded AAC buffers, so the engine's pre-roll threshold
+            // (counted in buffers) is reached by a fill as by real audio.
+            let c = left.min(1024);
             if !self.push(vec![0u8; c as usize * self.bytes_per_sample], c) {
                 return;
             }
@@ -689,8 +691,7 @@ fn decode_loop(
                         v.tl.samples_before(seg.end_ns),
                     )
                 };
-                v.lock().unwrap().fill_to(k_end);
-                a.lock().unwrap().fill_to(s_end, true);
+                fill_both(v, a, k_end, s_end);
                 status.update(|s| {
                     s.segments_failed += 1;
                     s.last_error =
@@ -715,6 +716,41 @@ fn decode_loop(
     let total = a.tl.samples();
     let counted = a.seen;
     a.fill_to(total, counted);
+}
+
+/// Fills video (black) and audio (silence) up to the given clip positions in small alternating
+/// steps. The queues are bounded and the engine only takes the clip on air once it has buffered
+/// both streams: filling one stream completely first could block on its full queue while the
+/// other stream is still empty, so the clip would never become ready (start timeout).
+fn fill_both(v: &Arc<Mutex<VideoOut>>, a: &Arc<Mutex<AudioOut>>, k_end: i64, s_end: i64) {
+    const STEP_FRAMES: i64 = 5;
+    loop {
+        let (vd, ad) = {
+            let mut vg = v.lock().unwrap();
+            let step_samples =
+                (vg.tl.rate * STEP_FRAMES as i128 * vg.tl.den / vg.tl.num.max(1)) as i64;
+            let target = (vg.next_k + STEP_FRAMES).min(k_end);
+            vg.fill_to(target);
+            let vd = vg.aborted || vg.next_k >= k_end;
+            drop(vg);
+            let mut ag = a.lock().unwrap();
+            let target = (ag.next_s + step_samples.max(1)).min(s_end);
+            ag.fill_to(target, true);
+            (vd, ag.aborted || ag.next_s >= s_end)
+        };
+        if vd && ad {
+            return;
+        }
+        // Finish the stream that is not done yet without waiting for the other.
+        if vd {
+            a.lock().unwrap().fill_to(s_end, true);
+            return;
+        }
+        if ad {
+            v.lock().unwrap().fill_to(k_end);
+            return;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------

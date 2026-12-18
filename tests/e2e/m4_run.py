@@ -131,6 +131,8 @@ class Turn:
 
     def server_env(self, transports="tcp", rest=True, relay=True, ttl=None, extra=None):
         urls = []
+        if transports == "udp":
+            urls.append(self["TURN_URL_UDP"])
         if transports in ("tcp", "both"):
             urls.append(self["TURN_URL_TCP"])
         if transports in ("tls", "both"):
@@ -925,6 +927,47 @@ def w16(c):
 
 
 # ----------------------------------------------------------------------------------------------- main
+@scenario("W17", "Relay-only over UDP TURN (WHEP_TURN_ALLOW_UDP): without the flag startup fails clearly (UDP-only list), with it a relay-only viewer connects: pair relay/relay udp, answer only typ relay, status reports udp, secrets not logged", est=120, needs_turn="udp-rest")
+def w17(c):
+    sec = SECRET_SENTINEL
+    c.turn = Turn("udp-rest", secret=sec)
+    env = c.turn.server_env("udp")
+    pl = os.path.join(c.d, "pl.json")
+    json.dump(L.playlist("v", [L.item("x", "http://127.0.0.1:1", "A", 0, 5)]), open(pl, "w"))
+    e = {k: v for k, v in os.environ.items() if not k.startswith("WHEP_")}
+    e.update({"HTTP_PORT": str(L.free_port()), "TAMS_URL": "http://127.0.0.1:1", "TAMS_AUTH_MODE": "none"})
+    e.update(env)
+    try:
+        r = subprocess.run(M3.SERVER + ["run", "--playlist", pl, "--srt-uri", f"srt://127.0.0.1:{L.free_port('udp')}?streamid=x"], env=e, capture_output=True, text=True, timeout=25)
+        out = r.stdout + r.stderr
+        c.check("noflag.startup_fails", r.returncode != 0 and "WHEP_TURN_ALLOW_UDP" in out, f"rc={r.returncode} message: {out.strip()[-200:]!r}")
+        c.check("noflag.noleak", sec not in out, "no secret value in the message")
+    except subprocess.TimeoutExpired:
+        c.check("noflag.startup_fails", False, "server did not exit on UDP-only relay config without WHEP_TURN_ALLOW_UDP")
+    env["WHEP_TURN_ALLOW_UDP"] = "true"
+    hold = 20
+    c.setup(int(hold + 40), env=env, token=None)
+    args = ["--hold", str(hold * HOLDX), "--policy", "relay", "--expect-pair", "relay", "--no-delete", "--epoch-ms", f"{c.epoch_ms():.0f}"]
+    p = c.view_bg(args)
+    time.sleep(min(12, hold / 2))
+    st = c.mon_status().json or {}
+    c.check("status.turn_protocols", st.get("turn_protocols") == ["udp"], f"turn_protocols {st.get('turn_protocols')}")
+    sess = [x.get("selected_pair") or {} for x in st.get("sessions", [])]
+    c.check("status.relay_protocol", any(x.get("relay_protocol") == "udp" for x in sess), f"selected_pair.relay_protocol {[x.get('relay_protocol') for x in sess]}")
+    rc, rep = c.view_wait(p, hold * 2 + 60)
+    c.save("w17", rep)
+    relay_media(c, "", rep, "udp", hold)
+    al = c.turn.allocations()
+    tlog = c.turn.log(400)
+    c.check("coturn.server_allocation", "playout-srv" in tlog, "an allocation by the server's own webrtcbin (REST label playout-srv) exists in the coturn log")
+    c.check("coturn.udp_allocations", al.get("sessions_on_udp_port", 0) >= 2 and al.get("allocate_success", 0) >= 2, f"coturn: {al} (expect >=2: client + playout)")
+    c.kill(c.server)
+    time.sleep(0.5)
+    log = open(c.server_log, errors="replace").read()
+    c.check("scan.server_log", sec not in log, "TURN secret not in server.log")
+    c.srt_finish()
+
+
 def main(argv):
     if argv and argv[0] == "list":
         for k, v in SCEN.items():

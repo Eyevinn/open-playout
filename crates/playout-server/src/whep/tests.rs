@@ -24,6 +24,7 @@ fn ice(policy: IcePolicy, rest: bool) -> IceSettings {
             label: "playout".into(),
         }),
         tls_ca_file: None,
+        allow_udp: false,
     }
 }
 

@@ -58,6 +58,9 @@ pub struct WhepArgs {
     /// Extra PEM CA for `turns:` (private CA / tests).
     #[arg(long, env = "WHEP_TURN_CA_FILE")]
     pub whep_turn_ca_file: Option<std::path::PathBuf>,
+    /// Under relay policy, also use UDP `turn:` URLs for the server's own webrtcbin (needs outbound UDP).
+    #[arg(long, env = "WHEP_TURN_ALLOW_UDP", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub whep_turn_allow_udp: bool,
     #[arg(long, env = "WHEP_CONNECT_TIMEOUT_MS", default_value_t = 20_000)]
     pub whep_connect_timeout_ms: u64,
     #[arg(long, env = "WHEP_GATHER_TIMEOUT_MS", default_value_t = 4_000)]
@@ -143,17 +146,20 @@ impl WhepArgs {
             .cloned()
             .collect();
         if policy == IcePolicy::Relay {
+            let allow_udp = self.whep_turn_allow_udp;
             let usable = turn_urls
                 .iter()
-                .any(|u| u.starts_with("turns:") || u.contains("transport=tcp"));
+                .any(|u| u.starts_with("turns:") || u.contains("transport=tcp") || allow_udp);
             if !turn_urls.is_empty() && !usable {
-                bail!("WHEP_ICE_TRANSPORT_POLICY=relay needs at least one TCP or TLS TURN URL in WHEP_TURN_URLS (UDP is not forwarded)");
+                bail!("WHEP_ICE_TRANSPORT_POLICY=relay needs at least one TCP or TLS TURN URL in WHEP_TURN_URLS (UDP is not forwarded; set WHEP_TURN_ALLOW_UDP=true to use UDP TURN, which needs outbound UDP)");
             }
-            if turn_urls
+            let has_udp = turn_urls
                 .iter()
-                .any(|u| !u.starts_with("turns:") && !u.contains("transport=tcp"))
-            {
-                tracing::warn!("relay policy: UDP TURN URLs in WHEP_TURN_URLS are ignored by the server (clients still see them)");
+                .any(|u| !u.starts_with("turns:") && !u.contains("transport=tcp"));
+            if has_udp && !allow_udp {
+                tracing::warn!("relay policy: UDP TURN URLs in WHEP_TURN_URLS are ignored by the server (clients still see them); set WHEP_TURN_ALLOW_UDP=true to use them");
+            } else if has_udp {
+                tracing::info!("relay policy with WHEP_TURN_ALLOW_UDP: server webrtcbin uses UDP TURN (outbound UDP from a host interface required)");
             }
         }
         if policy == IcePolicy::Relay && turn_urls.is_empty() {
@@ -204,6 +210,7 @@ impl WhepArgs {
                 static_cred,
                 rest,
                 tls_ca_file: self.whep_turn_ca_file.clone(),
+                allow_udp: self.whep_turn_allow_udp,
             },
             max_body_bytes: 64 * 1024,
             shims,
@@ -252,7 +259,54 @@ fn valid_ice_url(u: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_ice_url;
+    use super::{valid_ice_url, WhepArgs};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct W {
+        #[command(flatten)]
+        w: WhepArgs,
+    }
+
+    fn cfg(extra: &[&str]) -> anyhow::Result<super::WhepConfig> {
+        let mut a = vec!["x", "--whep-ice-transport-policy", "relay"];
+        a.extend_from_slice(extra);
+        W::try_parse_from(a).unwrap().w.whep_config()
+    }
+
+    #[test]
+    fn relay_udp_only_needs_allow_udp() {
+        let base = [
+            "--whep-turn-urls",
+            "turn:t.test:30034?transport=udp",
+            "--whep-turn-username",
+            "u",
+            "--whep-turn-credential",
+            "p",
+        ];
+        let e = cfg(&base).unwrap_err().to_string();
+        assert!(e.contains("WHEP_TURN_ALLOW_UDP"), "{e}");
+        assert!(!e.contains('p') || !e.contains("credential=p"));
+        let mut on = base.to_vec();
+        on.extend(["--whep-turn-allow-udp", "true"]);
+        let c = cfg(&on).unwrap();
+        assert!(c.ice.allow_udp);
+        // default off, and a mixed list needs no flag
+        assert!(!W::try_parse_from(["x"]).unwrap().w.whep_turn_allow_udp);
+        let mixed = [
+            "--whep-turn-urls",
+            "turn:t:3478?transport=udp,turn:t:3479?transport=tcp",
+            "--whep-turn-secret",
+            "s",
+        ];
+        assert!(!cfg(&mixed).unwrap().ice.allow_udp);
+    }
+
+    #[test]
+    fn relay_without_any_turn_url_still_fails() {
+        let e = cfg(&["--whep-turn-allow-udp", "true"]).unwrap_err();
+        assert!(e.to_string().contains("WHEP_TURN_URLS"));
+    }
 
     #[test]
     fn url_validation() {

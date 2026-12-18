@@ -58,6 +58,11 @@ impl<T> BoundedQueue<T> {
         it
     }
 
+    /// True when a producer would block: no more data can be buffered ahead.
+    pub fn is_full(&self) -> bool {
+        self.state.lock().unwrap().items.len() >= self.cap
+    }
+
     pub fn len(&self) -> usize {
         self.state.lock().unwrap().items.len()
     }
