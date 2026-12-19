@@ -1,6 +1,6 @@
 # ADR 0002: Loudness normalization
 
-- Status: Proposed
+- Status: Accepted (2026-12-19)
 - Date: 2026-12-19
 - Deciders: Eyevinn Technology
 - Issue: Eyevinn/open-playout#2
