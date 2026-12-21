@@ -503,6 +503,12 @@ async fn status_and_viewer_page() {
         .unwrap()
         .contains("default-src 'self'"));
     assert!(html.contains("RTCPeerConnection"));
+    // without #token=, TURN servers come without credentials: the viewer stops with a clear message
+    let guard = html
+        .find("TURN credentials are only given with the token")
+        .expect("no-token TURN guard");
+    assert!(html.contains("this monitor needs #token=... in the URL"));
+    assert!(guard < html.find("new RTCPeerConnection").unwrap());
     assert!(
         !html.contains("http://") && !html.contains("https://"),
         "no external assets"
