@@ -30,7 +30,8 @@
   <section class="res" id="res">
     <div class="row"><b>CPU</b><span id="cpuNow">-</span><canvas id="cpuC" width="900" height="180"></canvas></div>
     <div class="row"><b>Memory</b><span id="memNow">-</span><canvas id="memC" width="900" height="180"></canvas></div>
-    <div class="row" id="srt" hidden><b>SRT</b><code id="srtUrl"></code> <button id="srtCopy">Copy</button></div>
+    <div class="row" id="srt" hidden><b>SRT</b><code id="srtUrl"></code> <button id="srtCopy">Copy</button>
+      <span class="warn" id="srtDerived" hidden>derived from the output address; viewers may not reach it (set MONITOR_SRT_VIEW_URL)</span></div>
     <div class="row warn" id="resMsg" hidden></div>
   </section>
 </main>
@@ -313,6 +314,7 @@
       if (d.srt_view_url) {
         srt.hidden = false;
         document.getElementById("srtUrl").textContent = d.srt_view_url;
+        document.getElementById("srtDerived").hidden = d.srt_view_url_derived !== true;
       } else {
         srt.hidden = true;
       }
