@@ -237,7 +237,6 @@ impl From<crate::control::LoudnessControlError> for ApiError {
         use crate::control::LoudnessControlError as E;
         match e {
             E::NotImplemented => ApiError::not_implemented(),
-            E::Unavailable(msg) => ApiError::not_ready(msg),
         }
     }
 }

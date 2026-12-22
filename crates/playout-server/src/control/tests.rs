@@ -155,8 +155,10 @@ impl LoudnessControl for Fake {
             return Err(LoudnessControlError::NotImplemented);
         };
         let settings = *l.lock().unwrap();
-        LoudnessState::new(&settings, MEASURED)
-            .map_err(|e| LoudnessControlError::Unavailable(e.to_string()))
+        Ok(
+            LoudnessState::new(&settings, MEASURED)
+                .expect("handlers only store validated settings"),
+        )
     }
     async fn set_loudness(
         &self,

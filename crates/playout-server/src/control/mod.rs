@@ -66,8 +66,6 @@ pub const ROUTES: &[(&str, &str)] = &[
 pub enum LoudnessControlError {
     /// Loudness is not wired into the pipeline yet (501 `not_implemented`).
     NotImplemented,
-    /// The pipeline cannot take the request right now (503 `not_ready`).
-    Unavailable(String),
 }
 
 /// Loudness surface behind `GET`/`PUT /api/loudness` (ADR 0002 §8, §9).
