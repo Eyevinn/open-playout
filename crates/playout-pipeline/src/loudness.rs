@@ -280,3 +280,236 @@ impl LoudnessHandle {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The program's loudness chain (`appsrc ! ebur128level ! volume ! [limiter probe]`) in
+    //! isolation, non-live so it runs faster than real time; the controller is fed from the
+    //! bus exactly as the program supervisor does.
+    use super::*;
+    use crate::format::ProgramFormat;
+    use gstreamer_app as gst_app;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const RATE: usize = 48_000;
+    const CHUNK: usize = 1024;
+
+    struct Run {
+        out: Vec<f32>,
+        /// (pts, duration) per output buffer, ns.
+        times: Vec<(u64, u64)>,
+        chunks_in: usize,
+        volume_end: f64,
+    }
+
+    fn sine(amp: f32, secs: f64) -> Vec<f32> {
+        let n = (RATE as f64 * secs) as usize;
+        (0..n)
+            .flat_map(|i| {
+                let x = amp * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / RATE as f32).sin();
+                [x, x]
+            })
+            .collect()
+    }
+
+    fn pts(frame: usize) -> u64 {
+        frame as u64 * 1_000_000_000 / RATE as u64
+    }
+
+    fn rms(x: &[f32]) -> f64 {
+        (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+    }
+
+    fn run(
+        settings: Option<LoudnessSettings>,
+        input: &[f32],
+        nan_chunk: Option<usize>,
+    ) -> (Run, LoudnessHandle, StatusHandle) {
+        gst::init().unwrap();
+        crate::register_plugins().unwrap();
+        let f: ProgramFormat = "1920x1080@50".parse().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder()
+            .caps(&f.audio_caps())
+            .format(gst::Format::Time)
+            .block(true)
+            .build();
+        let meter = gst::ElementFactory::make("ebur128level")
+            .name(METER_NAME)
+            .property("interval", gst::ClockTime::SECOND.nseconds())
+            .build()
+            .unwrap();
+        let vol = gst::ElementFactory::make("volume")
+            .name(VOLUME_NAME)
+            .build()
+            .unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref(), &meter, &vol, sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([src.upcast_ref(), &meter, &vol, sink.upcast_ref()]).unwrap();
+
+        let status = StatusHandle::default();
+        let h = LoudnessHandle::new(vol.clone(), status.clone(), 2, RATE as u32);
+        if let Some(s) = settings {
+            h.apply(s).unwrap();
+        }
+        let ld = h.clone();
+        vol.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
+                    ld.process_buffer(buf.make_mut());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        if let Some(n) = nan_chunk {
+            // Injected after the meter, so only the normalizer sees the bad samples.
+            let count = AtomicUsize::new(0);
+            vol.static_pad("sink")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if count.fetch_add(1, Ordering::SeqCst) == n {
+                        if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
+                            let mut map = buf.make_mut().map_writable().unwrap();
+                            map.as_mut_slice()[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+        }
+        let ld = h.clone();
+        pipeline.bus().unwrap().set_sync_handler(move |_, msg| {
+            if let gst::MessageView::Element(e) = msg.view() {
+                if let Some(s) = e.structure() {
+                    if ld.on_element_message(s) {
+                        return gst::BusSyncReply::Drop;
+                    }
+                }
+            }
+            gst::BusSyncReply::Pass
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let frames = input.len() / 2;
+        let mut chunks_in = 0;
+        let mut start = 0;
+        while start < frames {
+            let end = (start + CHUNK).min(frames);
+            let bytes: Vec<u8> = input[start * 2..end * 2]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            let mut b = gst::Buffer::from_mut_slice(bytes);
+            {
+                let b = b.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_nseconds(pts(start)));
+                b.set_duration(gst::ClockTime::from_nseconds(pts(end) - pts(start)));
+            }
+            src.push_buffer(b).unwrap();
+            chunks_in += 1;
+            start = end;
+        }
+        src.end_of_stream().unwrap();
+
+        let mut out = Vec::new();
+        let mut times = Vec::new();
+        while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(20)) {
+            let b = s.buffer().unwrap();
+            times.push((
+                b.pts().unwrap().nseconds(),
+                b.duration().unwrap().nseconds(),
+            ));
+            let map = b.map_readable().unwrap();
+            out.extend(
+                map.as_slice()
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            );
+        }
+        let volume_end = vol.property::<f64>("volume");
+        pipeline.set_state(gst::State::Null).unwrap();
+        (
+            Run {
+                out,
+                times,
+                chunks_in,
+                volume_end,
+            },
+            h,
+            status,
+        )
+    }
+
+    fn assert_contiguous(r: &Run) {
+        assert_eq!(r.times.len(), r.chunks_in, "buffers lost");
+        for w in r.times.windows(2) {
+            assert_eq!(w[0].0 + w[0].1, w[1].0, "gap in buffer timestamps");
+        }
+    }
+
+    fn on() -> LoudnessSettings {
+        LoudnessSettings {
+            enabled: true,
+            ..LoudnessSettings::default()
+        }
+    }
+
+    #[test]
+    fn off_is_bit_exact_shifted_by_latency() {
+        let input = sine(0.5, 3.0);
+        let (r, h, _) = run(None, &input, None);
+        assert_contiguous(&r);
+        assert!(!h.state().enabled);
+        assert_eq!(r.volume_end, 1.0);
+        let d = h.latency_frames() * 2;
+        assert_eq!(r.out.len(), input.len());
+        assert!(r.out[..d].iter().all(|x| *x == 0.0));
+        assert!(
+            r.out[d..] == input[..input.len() - d],
+            "off changed samples"
+        );
+        let m = h.state().measured;
+        assert!(m.short_term_lufs.is_some() && m.true_peak_dbtp.is_some());
+    }
+
+    #[test]
+    fn on_moves_level_towards_target_without_gaps() {
+        // About -37 LUFS against the -23 LUFS R128 target: the gain must rise.
+        let input = sine(0.02, 20.0);
+        let (r, h, _) = run(Some(on()), &input, None);
+        assert_contiguous(&r);
+        assert!(h.state().enabled);
+        assert!(h.fault().is_none());
+        assert!(r.volume_end > 1.5, "gain did not rise: {}", r.volume_end);
+        let sec = RATE * 2;
+        let first = rms(&r.out[sec..2 * sec]);
+        let last = rms(&r.out[r.out.len() - sec..]);
+        assert!(last > first * 1.5, "level {first} -> {last}");
+    }
+
+    #[test]
+    fn fault_falls_back_to_pass_through_and_flow_continues() {
+        let input = sine(0.1, 4.0);
+        let nan_chunk = 50;
+        let (r, h, status) = run(Some(on()), &input, Some(nan_chunk));
+        assert_contiguous(&r);
+        assert!(h.fault().is_some());
+        assert!(!h.state().enabled);
+        assert_eq!(r.volume_end, 1.0);
+        let ev = status.snapshot().events;
+        assert_eq!(
+            ev.iter()
+                .filter(|e| e.kind == EventKind::LoudnessFault)
+                .count(),
+            1
+        );
+        // Well after the fault the output is the delayed input again.
+        let d = h.latency_frames() * 2;
+        let from = (nan_chunk + 5) * CHUNK * 2;
+        assert!(r.out[from..] == input[from - d..input.len() - d]);
+        // A new PUT clears the fault.
+        assert!(h.apply(on()).unwrap().enabled);
+        assert!(h.fault().is_none());
+    }
+}

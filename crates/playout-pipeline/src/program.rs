@@ -791,6 +791,33 @@ mod tests {
     use super::*;
     use crate::format::AUDIO_CHUNK_SAMPLES;
 
+    /// ADR 0002: the meter and gain sit between `asrc` and `aconv`, off by default.
+    #[test]
+    fn loudness_chain_is_wired_and_off_by_default() {
+        let fmt: ProgramFormat = "1920x1080@50".parse().unwrap();
+        let cfg = ProgramConfig::new(fmt, Output::Null);
+        let p = ProgramPipeline::new(&cfg, StatusHandle::default()).expect("program pipeline");
+        let peer = |name: &str| {
+            p.pipeline
+                .by_name(name)
+                .and_then(|e| e.static_pad("src"))
+                .and_then(|pad| pad.peer())
+                .and_then(|pad| pad.parent_element())
+                .map(|e| e.name().to_string())
+        };
+        assert_eq!(peer("asrc").as_deref(), Some(crate::loudness::METER_NAME));
+        assert_eq!(
+            peer(crate::loudness::METER_NAME).as_deref(),
+            Some(crate::loudness::VOLUME_NAME)
+        );
+        assert_eq!(peer(crate::loudness::VOLUME_NAME).as_deref(), Some("aconv"));
+        let st = p.loudness().state();
+        assert!(!st.enabled);
+        let avol = p.pipeline.by_name(crate::loudness::VOLUME_NAME).unwrap();
+        assert_eq!(avol.property::<f64>("volume"), 1.0);
+        p.shutdown();
+    }
+
     /// Issue #18: with an encoder slower than real time, the program input stays bounded by
     /// time (not by bytes, which grow with the frame size), drops are counted, and the
     /// pipeline keeps running.
