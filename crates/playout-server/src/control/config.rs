@@ -171,6 +171,20 @@ pub fn write_event_log<C: PlayoutControl>(args: &ControlArgs, control: &C) {
 #[allow(dead_code)] // documented placeholder surface; unused in the current binary
 pub struct Detached;
 
+impl super::LoudnessControl for Detached {
+    fn loudness(
+        &self,
+    ) -> Result<playout_core::loudness::LoudnessState, super::LoudnessControlError> {
+        Err(super::LoudnessControlError::Unavailable("not wired".into()))
+    }
+    async fn set_loudness(
+        &self,
+        _: playout_core::loudness::LoudnessSettings,
+    ) -> Result<playout_core::loudness::LoudnessState, super::LoudnessControlError> {
+        Err(super::LoudnessControlError::Unavailable("not wired".into()))
+    }
+}
+
 impl PlayoutControl for Detached {
     async fn edit(
         &self,
