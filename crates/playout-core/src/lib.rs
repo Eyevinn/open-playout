@@ -1,4 +1,4 @@
-//! Playlist model, validation, scheduling and SCTE-35 model. No GStreamer, network or
+//! Playlist model, validation, scheduling, SCTE-35 model and DVB-TTML encoding. No GStreamer, network or
 //! async-runtime dependencies: everything here is pure and deterministically testable.
 //!
 //! Modules:
@@ -6,6 +6,8 @@
 //! * [`scheduler`]: the sequential playback state machine (clock and events in, decisions out),
 //!   including the frozen-horizon calculation (ADR 0001 §12).
 //! * [`scte35`]: cue helpers and absolute cue positioning (ADR 0001 §13, modelled only in M2).
+//! * [`ttml`]: DVB-TTML subtitles (EN 303 560): TTML re-timing, 5 s documents, PES/descriptor
+//!   encoding (issue #37).
 //! * [`edit`]: live playlist edits (operations, rejection reasons, pure `apply`).
 //! * [`grid`]: exact frame-grid arithmetic.
 //! * [`loudness`]: loudness settings, validation and the pure gain controller (ADR 0002).
@@ -19,6 +21,7 @@ pub mod rfc3339;
 pub mod scheduler;
 pub mod scte35;
 pub mod timerange;
+pub mod ttml;
 mod validate;
 
 use serde::{Deserialize, Serialize};
