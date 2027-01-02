@@ -10,6 +10,8 @@
 //! * [`grid`]: exact frame-grid arithmetic.
 //! * [`loudness`]: loudness settings, validation and the pure gain controller (ADR 0002).
 //! * [`control`]: data types shared by the control surface (pipeline driver and HTTP server).
+//! * [`ttml`]: DVB-TTML subtitles (EN 303 560): parse, re-time, split into <= 5 s documents,
+//!   PES and descriptor encoders (issue #37).
 
 pub mod control;
 pub mod edit;
@@ -19,6 +21,7 @@ pub mod rfc3339;
 pub mod scheduler;
 pub mod scte35;
 pub mod timerange;
+pub mod ttml;
 mod validate;
 
 use serde::{Deserialize, Serialize};
