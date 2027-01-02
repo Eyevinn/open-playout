@@ -538,3 +538,182 @@ fn too_many_cues_is_reported_not_slow() {
     ));
     check(&out, 0, 60 * S);
 }
+
+/// Generous bound for the hostile-input tests below (debug build); the pre-fix code needed
+/// seconds to minutes for the same inputs in release.
+const HOSTILE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn timed_run(segs: &[TtmlInput], p: &ItemPlacement) -> (ItemSubtitles, std::time::Duration) {
+    let t0 = std::time::Instant::now();
+    let out = item_documents(segs, p).unwrap();
+    let took = t0.elapsed();
+    eprintln!("item_documents took {took:?}");
+    (out, took)
+}
+
+#[test]
+fn frame_time_near_i128_max_does_not_overflow() {
+    // Review #43: the rounding add in `to_ns` overflowed i128 for this (in-limit) input.
+    let x = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:frameRate="100000000" ttp:frameRateMultiplier="100000000 100000000"><body><div><p begin="170141183460469.2317316f">A</p></div></body></tt>"#;
+    let d = TtmlDocument::parse(x).unwrap();
+    let iv = d.intervals();
+    assert_eq!(iv[2].1, 1_701_411_834_604_692);
+    let out = item_documents(&[seg(0, 10, 0, x)], &place(0, 10, 0)).unwrap();
+    assert!(out.errors.is_empty());
+    check(&out, 0, 10 * S);
+}
+
+#[test]
+fn long_reverse_style_chain_is_linear() {
+    // Review #43: a style chain defined in reverse order made head pruning O(n^3) per
+    // document. `a0 -> a1 -> ... -> a1499`, defined last to first, plus an unreferenced chain.
+    const N: usize = 1500;
+    let mut head = String::from("<styling>");
+    for i in (0..N).rev() {
+        head.push_str(&format!(r#"<style xml:id="a{i}" style="a{}"/>"#, i + 1));
+    }
+    head.push_str(r#"<style xml:id="b0" style="b1"/><style xml:id="b1"/></styling>"#);
+    let mut body = String::from(r#"<div style="a0">"#);
+    for i in 0..100 {
+        body.push_str(&format!(
+            r#"<p begin="{}ms" end="{}ms">x</p>"#,
+            i * 100,
+            i * 100 + 50
+        ));
+    }
+    body.push_str("</div>");
+    let x = tt(&head, &body);
+    let (out, took) = timed_run(&[seg(0, 10, 0, &x)], &place(0, 10, 0));
+    assert!(took < HOSTILE_BOUND, "took {took:?}");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    check(&out, 0, 10 * S);
+    let d = &out.documents[0].xml;
+    assert!(d.contains(r#"xml:id="a0""#) && d.contains(&format!(r#"xml:id="a{}""#, N - 1)));
+    assert!(!d.contains(r#"xml:id="b0""#) && !d.contains(r#"xml:id="b1""#));
+
+    // Twice as long: the document is over one PES; reported quickly, not after minutes.
+    let mut head = String::from("<styling>");
+    for i in (0..2 * N).rev() {
+        head.push_str(&format!(r#"<style xml:id="a{i}" style="a{}"/>"#, i + 1));
+    }
+    head.push_str("</styling>");
+    let x = tt(&head, &body);
+    let (out, took) = timed_run(&[seg(0, 10, 0, &x)], &place(0, 10, 0));
+    assert!(took < HOSTILE_BOUND, "took {took:?}");
+    assert!(matches!(
+        out.errors[..],
+        [SegmentError {
+            error: TtmlError::DocumentTooLarge { .. },
+            ..
+        }]
+    ));
+    check(&out, 0, 10 * S);
+    assert!(out.documents.iter().all(|d| d.empty));
+}
+
+/// Body with one `<p>` active over the whole segment containing `always`, plus `cues` short
+/// cues (two change points each) at 1 ms spacing.
+fn always_active_plus_cues(always: &str, cues: usize) -> String {
+    let mut body = format!(r#"<div><p begin="0s" end="60s">{always}</p>"#);
+    for i in 0..cues {
+        body.push_str(&format!(
+            r#"<p begin="{}ms" end="{}ms">c</p>"#,
+            2 * i,
+            2 * i + 1
+        ));
+    }
+    body.push_str("</div>");
+    tt("", &body)
+}
+
+#[test]
+fn large_always_active_content_stops_the_segment() {
+    // Review #43: 40k `<br/>a` in one always-active `<p>` plus 9k cues (~570 KB, within all
+    // input limits) was re-extracted and re-serialised for each of ~18k intervals.
+    let x = always_active_plus_cues(&"<br/>a".repeat(40_000), 9_000);
+    assert!(x.len() < xml::MAX_INPUT_BYTES);
+    let ok = tt("", r#"<div><p begin="0s" end="1s">ok</p></div>"#);
+    let segs = [seg(0, 30, 0, &x), seg(30, 31, 30, &ok)];
+    let (out, took) = timed_run(&segs, &place(0, 31, 0));
+    assert!(took < HOSTILE_BOUND, "took {took:?}");
+    assert!(matches!(
+        out.errors[..],
+        [SegmentError {
+            index: 0,
+            error: TtmlError::DocumentTooLarge { .. }
+        }]
+    ));
+    check(&out, 0, 31 * S);
+    let t = texts(&out);
+    assert!(t[..t.len() - 1].iter().all(|d| d.2.is_empty()));
+    assert_eq!(t[t.len() - 1], (30_000, 31_000, "ok".into()));
+}
+
+#[test]
+fn work_budget_bounds_many_active_nodes_times_many_points() {
+    // Content that fits one PES but costs many nodes per document, times ~18k documents.
+    // Text-free (the `<p>` is dropped each time) and short text runs; `br` is untimed, so
+    // this stays under MAX_CHANGE_POINTS.
+    for always in ["<br/>".repeat(40_000), "a<br/>".repeat(6_000)] {
+        let x = always_active_plus_cues(&always, 9_000);
+        let (out, took) = timed_run(&[seg(0, 60, 0, &x)], &place(0, 60, 0));
+        assert!(took < HOSTILE_BOUND, "took {took:?}");
+        assert!(
+            matches!(
+                out.errors[..],
+                [SegmentError {
+                    index: 0,
+                    error: TtmlError::Unsupported(_)
+                }]
+            ),
+            "{:?}",
+            out.errors
+        );
+        check(&out, 0, 60 * S);
+        // Documents before the budget ran out are kept, the rest are empty.
+        assert!(!out.documents[0].empty);
+        assert!(out.documents.last().unwrap().empty);
+    }
+}
+
+#[test]
+fn hour_long_programme_in_one_segment_is_within_budget() {
+    // 3000 pretty-printed cues over an hour with a realistic head: no budget error.
+    let mut head = String::from("\n<styling>\n");
+    for i in 0..50 {
+        head.push_str(&format!(
+            "  <style xml:id=\"s{i}\" tts:color=\"#ffffff\" tts:fontSize=\"100%\"/>\n"
+        ));
+    }
+    head.push_str("</styling>\n<layout>\n");
+    for i in 0..10 {
+        head.push_str(&format!(
+            "  <region xml:id=\"r{i}\" tts:origin=\"10% 80%\" tts:extent=\"80% 20%\"/>\n"
+        ));
+    }
+    head.push_str("</layout>\n");
+    let mut body = String::from("\n<div>\n");
+    for i in 0..3000 {
+        body.push_str(&format!(
+            "  <p begin=\"{}ms\" end=\"{}ms\" region=\"r{}\"><span style=\"s{}\">Line {i}</span><br/><span style=\"s{}\">and more text here</span></p>\n",
+            i * 1200,
+            i * 1200 + 1000,
+            i % 10,
+            i % 50,
+            (i + 1) % 50
+        ));
+    }
+    body.push_str("</div>\n");
+    let x = tt(&head, &body);
+    let (out, took) = timed_run(&[seg(0, 3600, 0, &x)], &place(0, 3600, 0));
+    assert!(took < HOSTILE_BOUND, "took {took:?}");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    check(&out, 0, 3600 * S);
+    let t = texts(&out);
+    assert_eq!(t[1], (1000, 1200, String::new()));
+    assert_eq!(t[2], (1200, 2200, "Line 1and more text here".into()));
+    assert!(
+        !out.documents[2].xml.contains("\n  <p"),
+        "blank block text dropped"
+    );
+}

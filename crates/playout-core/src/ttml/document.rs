@@ -1,6 +1,8 @@
 //! TTML documents from TAMS segments: timing, re-timing onto the program timeline, clipping,
 //! and splitting into short self-contained documents (EN 303 560 §5.2.3.3, §5.2.3.5).
 
+use std::collections::{HashMap, HashSet};
+
 use super::pes::MAX_TTML_DOCUMENT_BYTES;
 use super::time::{parse_multiplier, parse_param, parse_time, TimeParams};
 use super::xml::{self, Element, Node, NS_XML};
@@ -9,10 +11,19 @@ use super::{TtmlError, EMPTY_DOCUMENT, MAX_DOCUMENT_DURATION_MS, NS_TT, NS_TTP};
 const NS_PER_MS: i128 = 1_000_000;
 /// Longest ` begin="<clock>" end="<clock>"` (13-digit hours for the largest i64 ms).
 const TIMING_SLOT_MAX: usize = 64;
-/// Most begin/end points one segment may contribute inside the item window. Splitting costs
-/// about points x nodes, so this bounds the work on hostile input; a real hour-long programme
-/// has a few thousand cues.
+/// Most begin/end points (two per timed element, counted before de-duplication) one segment
+/// may contribute inside the item window; a real hour-long programme has a few thousand cues.
+/// This bounds the number of documents, not the work per document: see [`MAX_RENDER_WORK`].
 pub const MAX_CHANGE_POINTS: usize = 20_000;
+/// Most rendering work one segment may cause, summed over all documents cut from it: one unit
+/// per node (element or text) visited while extracting the active content, one per head
+/// definition or other head node visited while pruning the head, and one per
+/// [`RENDER_BYTES_PER_UNIT`] bytes of serialised document. A segment that exceeds it is
+/// reported as [`TtmlError::Unsupported`] and the rest of its stretch gets empty documents.
+/// A real hour-long programme in one segment needs well under a tenth of this.
+pub const MAX_RENDER_WORK: usize = 2_000_000;
+/// Serialised bytes per unit of [`MAX_RENDER_WORK`].
+pub const RENDER_BYTES_PER_UNIT: usize = 32;
 
 /// A parsed TTML document (`ttp:timeBase="media"`, `par` time containers).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,16 +258,39 @@ fn round_ms(ns: i128) -> i64 {
 }
 
 /// An element with its active interval on the program timeline (ms); `b >= e` = never active.
+///
+/// Documents are cut at increasing program times, so each element keeps a sweep over its
+/// element children: `by_begin` (children that are ever active, by begin), a cursor into it
+/// and the `alive` ones (begun, not yet ended, in document order). Visiting an element then
+/// costs its alive children and text, not all its children.
 struct TimedEl<'a> {
     el: &'a Element,
     b: i64,
     e: i64,
     children: Vec<TimedNode<'a>>,
+    /// `(begin, index in children)` of element children with `b < e`, sorted.
+    by_begin: Vec<(i64, usize)>,
+    /// Next entry of `by_begin` not yet moved to `alive`.
+    next: usize,
+    /// `(index in children, end)` of begun element children, sorted by index.
+    alive: Vec<(usize, i64)>,
+    /// Indices of text children, in order.
+    texts: Vec<usize>,
 }
 
 enum TimedNode<'a> {
     El(TimedEl<'a>),
     Text(&'a str),
+}
+
+/// `body` and `div` have no character content in TTML (content model of block containers),
+/// so whitespace-only text between their children is formatting and is dropped.
+fn is_block_container(el: &Element) -> bool {
+    el.ns == NS_TT && matches!(el.local.as_str(), "body" | "div")
+}
+
+fn is_blank(t: &str) -> bool {
+    t.trim().is_empty()
 }
 
 /// Build the timed tree: natural interval, clipped to the object window `[w0, w1)`, shifted by
@@ -285,41 +319,81 @@ fn timed<'a>(
     } else {
         (0, 0)
     };
+    let block = is_block_container(el);
     let mut children = Vec::with_capacity(el.children.len());
+    let mut by_begin = Vec::new();
+    let mut texts = Vec::new();
     for c in &el.children {
-        children.push(match c {
-            Node::Element(ce) => TimedNode::El(timed(ce, b, e, w0, w1, shift, p, points)?),
-            Node::Text(t) => TimedNode::Text(t),
-        });
+        match c {
+            Node::Element(ce) => {
+                let t = timed(ce, b, e, w0, w1, shift, p, points)?;
+                if t.b < t.e {
+                    by_begin.push((t.b, children.len()));
+                }
+                children.push(TimedNode::El(t));
+            }
+            Node::Text(t) if block && is_blank(t) => {}
+            Node::Text(t) => {
+                texts.push(children.len());
+                children.push(TimedNode::Text(t));
+            }
+        }
     }
+    by_begin.sort_unstable();
     Ok(TimedEl {
         el,
         b: pb_ms,
         e: pe_ms,
         children,
-    })
-}
-
-fn has_text(el: &Element) -> bool {
-    el.children.iter().any(|c| match c {
-        Node::Text(t) => !t.trim().is_empty(),
-        Node::Element(e) => has_text(e),
+        by_begin,
+        next: 0,
+        alive: Vec::new(),
+        texts,
     })
 }
 
 const TIMING_ATTRS: [&str; 4] = ["begin", "end", "dur", "timeContainer"];
 
-/// Copy of `t` restricted to what is active over the whole of `[a, b)`, timing removed.
-fn extract(t: &TimedEl, a: i64, b: i64) -> Option<Element> {
+/// Copy of `t` restricted to what is active over the whole of `[a, b)`, timing removed, and
+/// whether it contains non-blank text. `div`/`p` without text are dropped. Successive calls on
+/// the same tree must have non-decreasing `a`. Adds the nodes visited to `work`.
+fn extract(t: &mut TimedEl, a: i64, b: i64, work: &mut usize) -> Option<(Element, bool)> {
     if !(t.b < t.e && t.b <= a && b <= t.e) {
         return None;
     }
+    let TimedEl {
+        el: src,
+        children,
+        by_begin,
+        next,
+        alive,
+        texts,
+        ..
+    } = t;
+    // Advance the sweep: children that have begun join, children that have ended leave for
+    // good (`a` never decreases, so an ended child is never active again).
+    let mut joined = false;
+    while let Some(&(cb, i)) = by_begin.get(*next) {
+        if cb > a {
+            break;
+        }
+        if let TimedNode::El(ct) = &children[i] {
+            alive.push((i, ct.e));
+            joined = true;
+        }
+        *next += 1;
+    }
+    alive.retain(|&(_, ce)| ce > a);
+    if joined {
+        alive.sort_unstable();
+    }
+    *work = work.saturating_add(1 + alive.len() + texts.len());
+
     let mut el = Element {
-        qname: t.el.qname.clone(),
-        ns: t.el.ns.clone(),
-        local: t.el.local.clone(),
-        attrs: t
-            .el
+        qname: src.qname.clone(),
+        ns: src.ns.clone(),
+        local: src.local.clone(),
+        attrs: src
             .attrs
             .iter()
             .filter(|at| !(at.ns.is_empty() && TIMING_ATTRS.contains(&at.local.as_str())))
@@ -327,98 +401,205 @@ fn extract(t: &TimedEl, a: i64, b: i64) -> Option<Element> {
             .collect(),
         children: Vec::new(),
     };
-    for c in &t.children {
-        match c {
-            TimedNode::Text(s) => el.children.push(Node::Text((*s).to_string())),
+    let mut text = false;
+    // Merge alive element children and text children in document order.
+    let (mut ai, mut ti) = (0, 0);
+    loop {
+        let na = alive.get(ai).map(|x| x.0);
+        let nt = texts.get(ti).copied();
+        let i = match (na, nt) {
+            (Some(x), Some(y)) if y < x => {
+                ti += 1;
+                y
+            }
+            (Some(x), _) => {
+                ai += 1;
+                x
+            }
+            (None, Some(y)) => {
+                ti += 1;
+                y
+            }
+            (None, None) => break,
+        };
+        match &mut children[i] {
+            TimedNode::Text(s) => {
+                text |= !is_blank(s);
+                el.children.push(Node::Text((*s).to_string()));
+            }
             TimedNode::El(ct) => {
-                if let Some(ce) = extract(ct, a, b) {
+                if let Some((ce, ct_text)) = extract(ct, a, b, work) {
+                    text |= ct_text;
                     el.children.push(Node::Element(ce));
                 }
             }
         }
     }
-    if el.ns == NS_TT && matches!(el.local.as_str(), "div" | "p") && !has_text(&el) {
+    if el.ns == NS_TT && matches!(el.local.as_str(), "div" | "p") && !text {
         return None;
     }
-    Some(el)
-}
-
-fn idrefs(el: &Element, local: &str, out: &mut Vec<String>) {
-    if let Some(v) = el.attr("", local) {
-        for id in v.split_ascii_whitespace() {
-            if !out.iter().any(|x| x == id) {
-                out.push(id.to_string());
-            }
-        }
-    }
-}
-
-/// Collect `style` and `region` references in a subtree.
-fn collect_refs(el: &Element, styles: &mut Vec<String>, regions: &mut Vec<String>) {
-    if el.ns == NS_TT {
-        idrefs(el, "style", styles);
-        idrefs(el, "region", regions);
-    }
-    for c in el.child_elements() {
-        collect_refs(c, styles, regions);
-    }
+    Some((el, text))
 }
 
 fn xml_id(el: &Element) -> Option<&str> {
     el.attr(NS_XML, "id")
 }
 
-/// `head` with only the `style`/`region` definitions that the kept body refers to (directly
-/// or through style chaining). If the body refers to no region at all, all regions are kept
-/// so region semantics stay unchanged. Other head content is kept as is.
-fn prune_head(head: &Element, body: &Element) -> Element {
-    let mut styles = Vec::new();
-    let mut regions = Vec::new();
-    collect_refs(body, &mut styles, &mut regions);
-    let keep_all_regions = regions.is_empty();
-    let defs: Vec<&Element> = head
-        .child_elements()
-        .filter(|e| e.is(NS_TT, "styling") || e.is(NS_TT, "layout"))
-        .flat_map(|e| e.child_elements())
-        .collect();
-    // Fixpoint over style chaining (bounded by the number of definitions).
-    for _ in 0..=defs.len() {
-        let before = styles.len();
-        for d in &defs {
-            let referenced = match xml_id(d) {
-                Some(id) if d.is(NS_TT, "style") => styles.iter().any(|s| s == id),
-                Some(id) if d.is(NS_TT, "region") => {
-                    keep_all_regions || regions.iter().any(|r| r == id)
-                }
-                _ => false,
-            };
-            if referenced {
-                let mut ignored = Vec::new();
-                collect_refs(d, &mut styles, &mut ignored);
-            }
-        }
-        if styles.len() == before {
-            break;
+/// IDREFS of attribute `local` on TTML elements of the subtree of `el`.
+fn collect_idrefs<'x>(el: &'x Element, local: &str, out: &mut Vec<&'x str>) {
+    if el.ns == NS_TT {
+        if let Some(v) = el.attr("", local) {
+            out.extend(v.split_ascii_whitespace());
         }
     }
-    let mut out = head.clone();
-    for c in out.children.iter_mut() {
-        if let Node::Element(group) = c {
-            if group.is(NS_TT, "styling") || group.is(NS_TT, "layout") {
-                group.children.retain(|n| match n {
+    for c in el.child_elements() {
+        collect_idrefs(c, local, out);
+    }
+}
+
+/// `(index in head.children, index in the group's children)`.
+type HeadPos = (usize, usize);
+
+/// Style and region definitions of a `head`, indexed once per segment so pruning per document
+/// is linear in what it keeps.
+struct HeadIndex<'a> {
+    head: &'a Element,
+    /// `style` definitions by `xml:id`.
+    styles: HashMap<&'a str, Vec<HeadPos>>,
+    /// Styles each `style` id refers to (style chaining, nested styles).
+    style_refs: HashMap<&'a str, Vec<&'a str>>,
+    /// `region` definitions by `xml:id`.
+    regions_by_id: HashMap<&'a str, Vec<usize>>,
+    /// Every `region` definition: position and the styles it refers to.
+    regions: Vec<(HeadPos, Vec<&'a str>)>,
+    /// Other nodes of the `styling`/`layout` groups (kept as is; blank text dropped).
+    other: Vec<HeadPos>,
+}
+
+fn is_def_group(el: &Element) -> bool {
+    el.is(NS_TT, "styling") || el.is(NS_TT, "layout")
+}
+
+impl<'a> HeadIndex<'a> {
+    fn new(head: &'a Element) -> Self {
+        let mut ix = HeadIndex {
+            head,
+            styles: HashMap::new(),
+            style_refs: HashMap::new(),
+            regions_by_id: HashMap::new(),
+            regions: Vec::new(),
+            other: Vec::new(),
+        };
+        for (g, gn) in head.children.iter().enumerate() {
+            let Node::Element(group) = gn else { continue };
+            if !is_def_group(group) {
+                continue;
+            }
+            for (c, n) in group.children.iter().enumerate() {
+                match n {
                     Node::Element(d) if d.is(NS_TT, "style") => {
-                        xml_id(d).is_some_and(|id| styles.iter().any(|s| s == id))
+                        // A style without xml:id cannot be referenced: dropped.
+                        if let Some(id) = xml_id(d) {
+                            ix.styles.entry(id).or_default().push((g, c));
+                            collect_idrefs(d, "style", ix.style_refs.entry(id).or_default());
+                        }
                     }
                     Node::Element(d) if d.is(NS_TT, "region") => {
-                        keep_all_regions
-                            || xml_id(d).is_some_and(|id| regions.iter().any(|r| r == id))
+                        if let Some(id) = xml_id(d) {
+                            ix.regions_by_id
+                                .entry(id)
+                                .or_default()
+                                .push(ix.regions.len());
+                        }
+                        let mut refs = Vec::new();
+                        collect_idrefs(d, "style", &mut refs);
+                        ix.regions.push(((g, c), refs));
                     }
-                    _ => true,
-                });
+                    Node::Text(t) if is_blank(t) => {}
+                    _ => ix.other.push((g, c)),
+                }
             }
         }
+        ix
     }
-    out
+
+    /// `head` with only the `style`/`region` definitions that `body` refers to (directly or
+    /// through style chaining). If the body refers to no region at all, all regions are kept
+    /// so region semantics stay unchanged. Other head content is kept as is. Adds the nodes
+    /// visited to `work`.
+    fn prune(&self, body: &Element, work: &mut usize) -> Element {
+        let mut style_ids = Vec::new();
+        let mut region_ids = Vec::new();
+        collect_idrefs(body, "style", &mut style_ids);
+        collect_idrefs(body, "region", &mut region_ids);
+        let kept_regions: Vec<usize> = if region_ids.is_empty() {
+            (0..self.regions.len()).collect()
+        } else {
+            let mut seen = HashSet::new();
+            region_ids
+                .into_iter()
+                .filter(|id| seen.insert(*id))
+                .flat_map(|id| self.regions_by_id.get(id).into_iter().flatten().copied())
+                .collect()
+        };
+        let mut keep: Vec<HeadPos> = self.other.clone();
+        let mut queue = style_ids;
+        for r in kept_regions {
+            let (pos, refs) = &self.regions[r];
+            keep.push(*pos);
+            queue.extend(refs.iter().copied());
+        }
+        // Style closure: each style id is expanded once.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut steps = 0usize;
+        while let Some(id) = queue.pop() {
+            steps += 1;
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(pos) = self.styles.get(id) {
+                keep.extend(pos.iter().copied());
+            }
+            if let Some(refs) = self.style_refs.get(id) {
+                queue.extend(refs.iter().copied());
+            }
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        *work = work.saturating_add(steps + keep.len() + self.head.children.len());
+
+        let mut out = Element {
+            qname: self.head.qname.clone(),
+            ns: self.head.ns.clone(),
+            local: self.head.local.clone(),
+            attrs: self.head.attrs.clone(),
+            children: Vec::with_capacity(self.head.children.len()),
+        };
+        let mut k = 0;
+        for (g, gn) in self.head.children.iter().enumerate() {
+            match gn {
+                Node::Element(group) if is_def_group(group) => {
+                    let mut pruned = Element {
+                        qname: group.qname.clone(),
+                        ns: group.ns.clone(),
+                        local: group.local.clone(),
+                        attrs: group.attrs.clone(),
+                        children: Vec::new(),
+                    };
+                    while let Some(&(kg, kc)) = keep.get(k) {
+                        if kg != g {
+                            break;
+                        }
+                        pruned.children.push(group.children[kc].clone());
+                        k += 1;
+                    }
+                    out.children.push(Node::Element(pruned));
+                }
+                other => out.children.push(other.clone()),
+            }
+        }
+        out
+    }
 }
 
 /// A non-empty document around the body-begin/end slot: `pre` + timing + `post`.
@@ -428,31 +609,56 @@ struct Template {
     post: String,
 }
 
-fn render_template(doc: &TtmlDocument, tree: &TimedEl, a: i64, b: i64) -> Option<Template> {
-    let body = extract(tree, a, b)?;
-    if !has_text(&body) {
-        return None;
-    }
-    let mut pre = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    doc.root.write_open_tag(&mut pre);
-    pre.push('>');
-    if let Some(head) = doc.head() {
-        prune_head(head, &body).write(&mut pre);
-    }
-    body.write_open_tag(&mut pre);
-    let mut post = String::from(">");
-    for c in &body.children {
-        match c {
-            Node::Element(e) => e.write(&mut post),
-            Node::Text(t) => xml::escape_text(t, &mut post),
+/// The document for `[a, b)` of `src`, `None` if nothing with text is active. Errors when the
+/// document would not fit one PES or the segment exceeds [`MAX_RENDER_WORK`].
+fn render_template(src: &mut Source, a: i64, b: i64) -> Result<Option<Template>, TtmlError> {
+    let mut work = 0usize;
+    let body = extract(&mut src.tree, a, b, &mut work);
+    let template = match body {
+        Some((body, true)) => {
+            let mut pre = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+            src.doc.root.write_open_tag(&mut pre);
+            pre.push('>');
+            if let Some(head) = &src.head {
+                head.prune(&body, &mut work).write(&mut pre);
+            }
+            body.write_open_tag(&mut pre);
+            let mut post = String::from(">");
+            for c in &body.children {
+                match c {
+                    Node::Element(e) => e.write(&mut post),
+                    Node::Text(t) => xml::escape_text(t, &mut post),
+                }
+            }
+            post.push_str("</");
+            post.push_str(&body.qname);
+            post.push_str("></");
+            post.push_str(&src.doc.root.qname);
+            post.push('>');
+            Some(Template { pre, post })
         }
+        _ => None,
+    };
+    let bytes = template
+        .as_ref()
+        .map_or(0, |t| t.pre.len() + t.post.len() + TIMING_SLOT_MAX);
+    src.work = src
+        .work
+        .saturating_add(work)
+        .saturating_add(bytes / RENDER_BYTES_PER_UNIT);
+    if bytes > MAX_TTML_DOCUMENT_BYTES {
+        return Err(TtmlError::DocumentTooLarge {
+            bytes,
+            max: MAX_TTML_DOCUMENT_BYTES,
+        });
     }
-    post.push_str("</");
-    post.push_str(&body.qname);
-    post.push_str("></");
-    post.push_str(&doc.root.qname);
-    post.push('>');
-    Some(Template { pre, post })
+    if src.work > MAX_RENDER_WORK {
+        return Err(TtmlError::Unsupported(format!(
+            "rendering needs more than {MAX_RENDER_WORK} work units (too many nodes active \
+             across too many change points)"
+        )));
+    }
+    Ok(template)
 }
 
 /// `hh:mm:ss.mmm` (hours at least two digits).
@@ -506,6 +712,11 @@ struct Source<'a> {
     wa: i64,
     wb: i64,
     tree: TimedEl<'a>,
+    head: Option<HeadIndex<'a>>,
+    /// Rendering work spent so far (see [`MAX_RENDER_WORK`]).
+    work: usize,
+    /// Set after an error: the rest of the window gets empty documents.
+    failed: bool,
 }
 
 /// Turn the TTML segments of one subtitle track of one item into contiguous documents on the
@@ -515,8 +726,11 @@ struct Source<'a> {
 /// Per segment: document times are object time; `+ ts_offset` gives flow time; the content is
 /// clipped to the segment's timerange, its `object_timerange` and the item's in/out. Where
 /// segments overlap, the earlier one wins. A segment that fails to parse, uses unsupported
-/// TTML, or yields a document over [`MAX_TTML_DOCUMENT_BYTES`] is reported in
-/// [`ItemSubtitles::errors`] and its stretch gets empty documents.
+/// TTML or has more than [`MAX_CHANGE_POINTS`] change points is reported in
+/// [`ItemSubtitles::errors`] and its whole stretch gets empty documents. A segment that yields
+/// a document over [`MAX_TTML_DOCUMENT_BYTES`] or exceeds [`MAX_RENDER_WORK`] is reported the
+/// same way; documents cut from it before that point are kept and the rest of its stretch gets
+/// empty documents. Total work is therefore bounded per segment.
 ///
 /// Errors only for an invalid placement (`out <= in`, negative program start, or a program end
 /// beyond `i64` ns).
@@ -599,6 +813,9 @@ pub fn item_documents(
                     wa,
                     wb,
                     tree,
+                    head: doc.head().map(HeadIndex::new),
+                    work: 0,
+                    failed: false,
                 });
             }
             Err(error) => errors.push(SegmentError {
@@ -616,21 +833,17 @@ pub fn item_documents(
     for w in points.windows(2) {
         let (a, b) = (w[0], w[1]);
         let mut content = None;
-        if let Some(src) = sources.iter().find(|s| s.wa <= a && b <= s.wb) {
-            content = render_template(src.doc, &src.tree, a, b);
-            if let Some(t) = &content {
-                let len = t.pre.len() + t.post.len() + TIMING_SLOT_MAX;
-                if len > MAX_TTML_DOCUMENT_BYTES {
-                    if !errors.iter().any(|e: &SegmentError| e.index == src.index) {
+        if let Some(src) = sources.iter_mut().find(|s| s.wa <= a && b <= s.wb) {
+            if !src.failed {
+                match render_template(src, a, b) {
+                    Ok(t) => content = t,
+                    Err(error) => {
+                        src.failed = true;
                         errors.push(SegmentError {
                             index: src.index,
-                            error: TtmlError::DocumentTooLarge {
-                                bytes: len,
-                                max: MAX_TTML_DOCUMENT_BYTES,
-                            },
+                            error,
                         });
                     }
-                    content = None;
                 }
             }
         }

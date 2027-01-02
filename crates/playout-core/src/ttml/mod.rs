@@ -29,7 +29,8 @@ pub mod xml;
 
 pub use document::{
     clock_time, empty_documents, item_documents, ItemPlacement, ItemSubtitles, SegmentError,
-    SubtitleDocument, TtmlDocument, TtmlInput, MAX_CHANGE_POINTS,
+    SubtitleDocument, TtmlDocument, TtmlInput, MAX_CHANGE_POINTS, MAX_RENDER_WORK,
+    RENDER_BYTES_PER_UNIT,
 };
 pub use pes::{
     pes_data_field, PesError, TtmlSubtitlingDescriptor, EXTENSION_DESCRIPTOR_TAG,

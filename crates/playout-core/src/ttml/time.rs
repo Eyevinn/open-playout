@@ -130,17 +130,23 @@ fn parse_dec(expr: &str, s: &str, allow_frac: bool) -> Result<Dec, TtmlError> {
     })
 }
 
-/// `d * num / den` in ns, rounded half up, checked to fit `i64`.
+/// `d * num / den` in ns, rounded half up, checked to fit `i64`. Every step is overflow-free:
+/// the products are checked and the rounding uses quotient and remainder (`x + den / 2` could
+/// overflow `i128` when `x` is close to its maximum).
 fn to_ns(expr: &str, d: Dec, num: i128, den: i128) -> Result<i128, TtmlError> {
-    let den = den
-        .checked_mul(10i128.pow(d.scale))
+    let den = 10i128
+        .checked_pow(d.scale)
+        .and_then(|s| den.checked_mul(s))
         .filter(|&x| x > 0)
         .ok_or_else(|| bad(expr, "overflow"))?;
     let x = d
         .mantissa
         .checked_mul(num)
+        .filter(|&x| x >= 0)
         .ok_or_else(|| bad(expr, "overflow"))?;
-    let r = (x + den / 2) / den;
+    let (q, rem) = (x / den, x % den);
+    // Half up: `rem >= den / 2` rounded up, i.e. `2 * rem >= den`, without computing `2 * rem`.
+    let r = if rem >= den - rem { q + 1 } else { q };
     if r > i64::MAX as i128 {
         return Err(bad(expr, "time too large"));
     }
@@ -329,6 +335,31 @@ mod tests {
                 "{e:?} should fail"
             );
         }
+    }
+
+    #[test]
+    fn rounding_near_i128_max_does_not_overflow() {
+        // Review #43: mantissa * num is just below i128::MAX, so `x + den / 2` overflowed.
+        let p = TimeParams {
+            frame_rate: 100_000_000,
+            frame_rate_multiplier: (100_000_000, 100_000_000),
+            frame_rate_given: true,
+            ..Default::default()
+        };
+        // 10 ns per frame: 1_701_411_834_604_692.317316 ns, rounded down.
+        assert_eq!(
+            parse_time("170141183460469.2317316f", &p).unwrap(),
+            1_701_411_834_604_692
+        );
+        assert_eq!(
+            parse_time("170141183460469.2317315f", &p).unwrap(),
+            1_701_411_834_604_692
+        );
+        assert_eq!(parse_time("0.05f", &p).unwrap(), 1, "half up");
+        assert_eq!(parse_time("0.0499999f", &p).unwrap(), 0);
+        // Largest accepted mantissa with the largest factor: an error, never a panic.
+        assert!(parse_time("999999999999999.999999999999h", &p).is_err());
+        assert!(parse_time("999999999999999.999999999999f", &p).is_err());
     }
 
     #[test]
